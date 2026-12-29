@@ -1,0 +1,129 @@
+-- Where things are, and the small texts vvcs reads and writes (pure).
+
+-- The arguments as owned strings.
+pub words : &[&str] -> Vec String
+words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+-- `git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-common-dir`.
+@derive Debug Clone PartialEq Eq
+pub data Located
+  pub top     String
+  pub git_dir String
+  pub common  String
+
+pub located_of : &str -> Result Located String
+located_of text =
+  ls = (text.lines ()).collect () : Vec (&str)
+  | ls.len () == 3 = Ok $ Located {
+    top = ls[0].to_string (),
+    git_dir = ls[1].to_string (),
+    common = ls[2].to_string (),
+  }
+  | _              = Err ("not a work tree of a git repository".to_string ())
+
+-- The main checkout: the directory around the common git directory.
+pub root_of : &str -> Result String String
+root_of common =
+  | common.ends_with "/.git" = Ok $ (common[0..common.len () - 5]).to_string ()
+  | _                        = Err "the repository at {common} has no main checkout"
+
+-- Where `worktree new BRANCH` puts BRANCH: `/` becomes `-`.
+pub slot_path : &str -> &str -> String
+slot_path root branch =
+  slug = branch.replace '/' "-"
+  "{root}/.tmp/wt/{slug}"
+
+-- The cargo config every worktree under `.tmp/wt/` finds in a parent directory.
+pub cargo_config_path : &str -> String
+cargo_config_path root = "{root}/.tmp/wt/.cargo/config.toml"
+
+pub cargo_target : &str -> String
+cargo_target root = "{root}/.tmp/cargo-target"
+
+pub cargo_config : &str -> String
+cargo_config root =
+  target = cargo_target root
+  "# Written by vvcs: every worktree under .tmp/wt shares one cargo target.\n[build]\ntarget-dir = \"{target}\"\n"
+
+-- The line `info/exclude` gets when `.tmp/` is not ignored yet.
+pub const EXCLUDE : &str = "/.tmp/\n"
+
+-- A temporary index next to the real one.
+pub temp_index : &str -> u32 -> String
+temp_index git_dir pid = "{git_dir}/vvcs-index-{pid}"
+
+-- The environment that points git at another index.
+pub index_env : &str -> Vec (String, String)
+index_env path = [("GIT_INDEX_FILE".to_string (), path.to_string ())].to_vec ()
+
+-- Who a snapshot commit is by: fixed, so it needs no git identity.
+pub identity : Vec (String, String)
+identity = ([("GIT_AUTHOR_NAME", "vvcs"), ("GIT_AUTHOR_EMAIL", "vvcs@localhost"), ("GIT_COMMITTER_NAME", "vvcs"), ("GIT_COMMITTER_EMAIL", "vvcs@localhost")].map (\p -> (p.0.to_string (), p.1.to_string ()))).to_vec ()
+
+-- A formatter or linter the repository asks for: `vvcs.format` / `vvcs.lint`,
+-- a command line (split on spaces, no shell) that gets the paths appended.
+@derive Debug Clone PartialEq Eq
+pub data Check
+  pub kind    String
+  pub command (Vec String)
+
+-- `git config --get-regexp '^vvcs\.(format|lint)$'`: formatters first, then linters.
+pub checks_of : &str -> Vec Check
+checks_of text =
+  mut all = Vec::new () : Vec Check
+  mut it = text.lines ()
+  loop
+    Some line = it.next () else break
+    parts = (line.split_whitespace ()).collect () : Vec (&str)
+    | parts.len () >= 2 =
+      key = parts[0].to_lowercase ()
+      | key == "vvcs.format" || key == "vvcs.lint" = all.push (Check {
+        kind = (key[5..key.len ()]).to_string (),
+        command = words (&parts[1..parts.len ()]),
+      })
+  all.sort_by_key (\c -> c.kind != "format")
+  all
+
+-- The first line of a commit message.
+pub subject_of : &str -> String
+subject_of message = ((((message.trim ()).lines ()).next ()).unwrap_or "").to_string ()
+
+-- The paths of a NUL-separated list.
+pub nul_split : &str -> Vec String
+nul_split text = (((text.split '\0').filter (\s -> !s.is_empty ())).map (\s -> s.to_string ())).collect ()
+
+-- The last few lines of what a failing command said.
+pub tail_of : &str -> usize -> String
+tail_of text n =
+  ls = ((text.trim ()).lines ()).collect () : Vec (&str)
+  start = (ls.len ()).saturating_sub n
+  (ls[start..ls.len ()]).join "\n"
+
+test "rev-parse output to the three directories, and the main checkout"
+  l = (located_of "/r/.tmp/wt/x\n/r/.git/worktrees/x\n/r/.git\n").expect "three lines"
+  assert_eq! \-> l.top \-> "/r/.tmp/wt/x"
+  assert_eq! \-> l.git_dir \-> "/r/.git/worktrees/x"
+  assert_eq! \-> root_of (&l.common) \-> Ok ("/r".to_string ())
+  assert! \-> (located_of "").is_err ()
+  assert! \-> (root_of "/srv/bare.git").is_err ()
+
+test "worktree slots and the shared cargo target"
+  assert_eq! \-> slot_path "/r" "feat/x" \-> "/r/.tmp/wt/feat-x"
+  assert_eq! \-> cargo_config_path "/r" \-> "/r/.tmp/wt/.cargo/config.toml"
+  assert! \-> (cargo_config "/r").contains "target-dir = \"/r/.tmp/cargo-target\""
+  assert_eq! \-> temp_index "/r/.git" 7 \-> "/r/.git/vvcs-index-7"
+  assert_eq! \-> (index_env "/i")[0].1 \-> "/i"
+  assert_eq! \-> identity ().len () \-> 4
+
+test "checks: formatters before linters, the command split"
+  cs = checks_of "vvcs.lint taplo check\nvvcs.format treefmt --no-cache\nvvcs.other x\nvvcs.format\n"
+  assert_eq! \-> cs.len () \-> 2
+  assert_eq! \-> cs[0].kind \-> "format"
+  assert_eq! \-> cs[0].command \-> words (&["treefmt", "--no-cache"])
+  assert_eq! \-> cs[1].kind \-> "lint"
+
+test "subjects, NUL lists and tails"
+  assert_eq! \-> subject_of "\n fix: x\n\nbody" \-> "fix: x"
+  assert_eq! \-> nul_split "a\0b c\0" \-> words (&["a", "b c"])
+  assert_eq! \-> tail_of "1\n2\n3\n" 2 \-> "2\n3"
+  assert_eq! \-> tail_of "" 2 \-> ""

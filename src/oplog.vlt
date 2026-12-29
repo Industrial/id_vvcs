@@ -1,0 +1,188 @@
+-- The operation log (pure): what a snapshot records in its commit message,
+-- how operations are numbered, and how `log` says them.
+--
+-- A snapshot is a commit whose tree is the work tree (tracked and untracked,
+-- not ignored), with HEAD (if any) and a second commit, whose tree is the
+-- index, as parents. It is kept as `refs/vvcs/ops/<n>`.
+
+pub const OPS : &str = "refs/vvcs/ops/"
+
+-- The for-each-ref format `entries_of` reads: NUL between fields, \x01 after each.
+pub const LISTING : &str = "%(refname)%00%(objectname)%00%(creatordate:format:%m-%d %H:%M)%00%(contents)%01"
+
+@derive Debug Clone PartialEq Eq Default
+pub data Snap
+  pub label    String
+  pub worktree String
+  pub branch   String
+  pub head     String
+
+pub message_of : &Snap -> String
+message_of s = "vvcs: {s.label}\n\nworktree: {s.worktree}\nbranch: {s.branch}\nhead: {s.head}\n"
+
+value_of : &str -> &str -> String
+value_of text key =
+  prefix = "{key}: "
+  found = (text.lines ()).find (\l -> l.starts_with (&prefix))
+  found.map_or (String::new ()) (\l -> (l[prefix.len ()..l.len ()]).trim ().to_string ())
+
+pub snap_of : &str -> Option Snap
+snap_of text =
+  first = ((text.lines ()).next ()).unwrap_or ""
+  | first.starts_with "vvcs: " = Some $ Snap {
+    label = (first[6..first.len ()]).to_string (),
+    worktree = value_of text "worktree",
+    branch = value_of text "branch",
+    head = value_of text "head",
+  }
+  | _                          = None
+
+@derive Debug Clone PartialEq Eq
+pub data Entry
+  pub n      u64
+  pub commit String
+  pub date   String
+  pub snap   Snap
+
+op_number : &str -> Option u64
+op_number refname = (refname.strip_prefix OPS).and_then (\n -> n.parse ().ok ())
+
+entry_of : &str -> Option Entry
+entry_of record =
+  fields = ((record.trim_start_matches '\n').split '\0').collect () : Vec (&str)
+  | fields.len () < 4 = None
+  | _                 =
+    n    = (op_number (fields[0]))?
+    snap = (snap_of (fields[3]))?
+    Some $ Entry {
+      n,
+      commit = fields[1].to_string (),
+      date = fields[2].to_string (),
+      snap,
+    }
+
+-- The listing, newest first.
+pub entries_of : &str -> Vec Entry
+entries_of listing =
+  mut all = ((listing.split '\u{1}').filter_map entry_of).collect () : Vec Entry
+  all.sort_by_key (\e -> std::cmp::Reverse e.n)
+  all
+
+-- The number the next operation gets.
+pub next_op : &[Entry] -> u64
+next_op entries = ((entries.iter ().map (\e -> e.n)).max ()).map_or 1 (\n -> n + 1)
+
+-- The operation `undo` means without a number: this checkout's newest.
+pub latest : &[Entry] -> &str -> Option u64
+latest entries top = ((entries.iter ()).find (\e -> e.snap.worktree == top)).map (\e -> e.n)
+
+pub find : &[Entry] -> u64 -> Option Entry
+find entries n = ((entries.iter ()).find (\e -> e.n == n)).cloned ()
+
+where_of : &Snap -> String
+where_of s =
+  b =
+    | s.branch.is_empty () = "detached".to_string ()
+    | _                    = (s.branch.trim_start_matches "refs/heads/").to_string ()
+  h =
+    | s.head.is_empty () = "unborn".to_string ()
+    | _                  = (s.head.chars ().take 7).collect ()
+  "{b} {h}"
+
+-- What `log` says: this checkout's newest `limit` operations, and how many
+-- belong to other worktrees of the repository.
+pub render_log : &[Entry] -> &str -> usize -> String
+render_log entries top limit =
+  ours = ((entries.iter ()).filter (\e -> e.snap.worktree == top)).collect () : Vec (&Entry)
+  others = entries.len () - ours.len ()
+  mut out = String::new ()
+  | ours.is_empty () = out.push_str "no operations yet in this checkout\n"
+
+  mut it = (ours.iter ()).take limit
+  loop
+    Some e = it.next () else break
+    out.push_str (&"{e.n}  {e.date}  {e.snap.label}  [before: {where_of (&e.snap)}]\n")
+  | ours.len () > limit = out.push_str (&"+{ours.len () - limit} older\n")
+
+  | others > 0 = out.push_str (&"{others} in other worktrees\n")
+  out
+
+-- `git commit-tree` for a snapshot: no signing, HEAD (if any) and `second` as parents.
+pub commit_tree_args : &str -> &str -> Option String -> &str -> Vec String
+commit_tree_args tree head second message =
+  mut args = ["commit-tree".to_string (), "--no-gpg-sign".to_string (), tree.to_string ()].to_vec ()
+  | !head.is_empty () =
+    args.push ("-p".to_string ())
+    args.push (head.to_string ())
+
+  | second is Some c =
+    args.push ("-p".to_string ())
+    args.push c
+
+  args.push ("-m".to_string ())
+  args.push (message.to_string ())
+  args
+
+@cfg test
+snap : &str -> &str -> Snap
+snap label top = Snap {
+  label = label.to_string (),
+  worktree = top.to_string (),
+  branch = "refs/heads/main".to_string (),
+  head = "0123456789abcdef".to_string (),
+}
+
+@cfg test
+record : u64 -> &str -> &str -> String
+record n label top = "\nrefs/vvcs/ops/{n}\0c{n}\012-30 10:0{n}\0{message_of (&snap label top)}\u{1}"
+
+test "a snapshot's message reads back"
+  s = snap "commit: x" "/r"
+  assert_eq! \-> snap_of (&message_of (&s)) \-> Some s
+  assert_eq! \-> snap_of "a commit of somebody else" \-> None
+  fresh = Snap {
+    label = "undo 1".to_string (),
+    worktree = "/r".to_string (),
+    branch = String::new (),
+    head = String::new (),
+  }
+  assert_eq! \-> snap_of (&message_of (&fresh)) \-> Some fresh
+
+test "the listing, newest first; numbering; the latest of this checkout"
+  r1 = record 1 "a" "/r"
+  r2 = record 2 "b" "/r"
+  r10 = record 10 "c" "/other"
+  listing = "{r2}{r10}{r1}\nrefs/vvcs/ops/x\0c\0d\0vvcs: odd\u{1}\n"
+  es = entries_of (&listing)
+  assert_eq! \-> ((es.iter ().map (\e -> e.n)).collect () : Vec u64) \-> [10, 2, 1].to_vec ()
+  assert_eq! \-> next_op (&es) \-> 11
+  assert_eq! \-> next_op (&[]) \-> 1
+  assert_eq! \-> latest (&es) "/r" \-> Some 2
+  assert_eq! \-> latest (&es) "/none" \-> None
+  assert_eq! \-> (find (&es) 1).map (\e -> e.commit) \-> Some ("c1".to_string ())
+  assert_eq! \-> find (&es) 5 \-> None
+
+test "log: this checkout's operations, the rest counted"
+  r1 = record 1 "a" "/r"
+  r2 = record 2 "b" "/o"
+  r3 = record 3 "c" "/r"
+  es = entries_of (&"{r3}{r2}{r1}")
+  text = render_log (&es) "/r" 1
+  assert_eq! \-> text \-> "3  12-30 10:03  c  [before: main 0123456]\n+1 older\n1 in other worktrees\n"
+  assert_eq! \-> render_log (&[]) "/r" 5 \-> "no operations yet in this checkout\n"
+  bare = Entry {
+    n = 4,
+    commit = "c".to_string (),
+    date = "d".to_string (),
+    snap = Snap {
+      label = "x".to_string (),
+      worktree = "/r".to_string (),
+      branch = String::new (),
+      head = String::new (),
+    },
+  }
+  assert_eq! \-> render_log (&[bare]) "/r" 5 \-> "4  d  x  [before: detached unborn]\n"
+
+test "commit-tree arguments"
+  assert_eq! \-> commit_tree_args "t" "" None "m" \-> (["commit-tree", "--no-gpg-sign", "t", "-m", "m"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> commit_tree_args "t" "h" (Some ("i".to_string ())) "m" \-> (["commit-tree", "--no-gpg-sign", "t", "-p", "h", "-p", "i", "-m", "m"].map (\s -> s.to_string ())).to_vec ()

@@ -1,0 +1,133 @@
+-- Temporary repositories for the tests, and the binary run in them. Every
+-- git and vvcs run here ignores the user's global and system git config.
+
+import std::io::Write
+import std::os::unix::fs::PermissionsExt
+import std::path::{Path, PathBuf}
+import std::process::{Command, Output, Stdio}
+
+pub const BIN : &str = env! \-> "CARGO_BIN_EXE_vvcs"
+
+isolated : Command -> Command
+isolated c =
+  mut c = c
+  c.env "GIT_CONFIG_GLOBAL" "/dev/null"
+  c.env "GIT_CONFIG_NOSYSTEM" "1"
+  c.env_remove "GIT_DIR"
+  c.env_remove "GIT_INDEX_FILE"
+  c.env_remove "GIT_WORK_TREE"
+  c
+
+-- A new repository with one commit of `seed.txt`, on branch main.
+pub fresh : &str -> PathBuf
+fresh tag =
+  dir = (std::env::temp_dir ()).join "vvcs-test-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (&dir)).expect "a temporary directory"
+  git (&dir) (&["init", "-q", "-b", "main"])
+  git (&dir) (&["config", "user.name", "t"])
+  git (&dir) (&["config", "user.email", "t@t"])
+  put (&dir) "seed.txt" "seed\n"
+  git (&dir) (&["add", "seed.txt"])
+  git (&dir) (&["commit", "-q", "-m", "seed"])
+  dir
+
+pub gone : &Path -> ()
+gone dir =
+  (std::fs::remove_dir_all dir).ok ()
+  ()
+
+-- git in `dir`; it must succeed; its stdout.
+pub git : &Path -> &[&str] -> String
+git dir args =
+  o = git_run dir args
+  said = String::from_utf8_lossy (&o.stderr)
+  assert! \-> o.status.success () \-> "git {args:?}: {said}"
+  (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+pub git_run : &Path -> &[&str] -> Output
+git_run dir args =
+  mut c = isolated (Command::new "git")
+  c.args args
+  c.current_dir dir
+  (c.output ()).expect "git runs"
+
+-- vvcs in `dir`.
+pub vvcs : &Path -> &[&str] -> Output
+vvcs dir args =
+  mut c = isolated (Command::new BIN)
+  c.args args
+  c.current_dir dir
+  (c.output ()).expect "the binary runs"
+
+-- vvcs with `input` on stdin.
+pub vvcs_fed : &Path -> &[&str] -> &str -> Output
+vvcs_fed dir args input =
+  mut c = isolated (Command::new BIN)
+  c.args args
+  c.current_dir dir
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.stderr (Stdio::piped ())
+  mut child = (c.spawn ()).expect "the binary starts"
+  fed = input.to_string ()
+  mut sink = (child.stdin.take ()).expect "a stdin pipe"
+  (sink.write_all (fed.as_bytes ())).expect "stdin written"
+  drop sink
+  (child.wait_with_output ()).expect "the binary ends"
+
+pub out : &Output -> String
+out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+pub err : &Output -> String
+err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
+
+pub put : &Path -> &str -> &str -> ()
+put dir path text = put_bytes dir path (text.as_bytes ())
+
+pub put_bytes : &Path -> &str -> &[u8] -> ()
+put_bytes dir path bytes =
+  file = dir.join path
+  | file.parent () is Some up = (std::fs::create_dir_all up).expect "a directory"
+
+  (std::fs::write (&file) bytes).expect "a file written"
+  ()
+
+pub read : &Path -> &str -> String
+read dir path = ((std::fs::read_to_string (dir.join path))).unwrap_or ("<missing>".to_string ())
+
+pub executable : &Path -> &str -> ()
+executable dir path =
+  file = dir.join path
+  mut perms = ((std::fs::metadata (&file)).expect "a file").permissions ()
+  perms.set_mode 0o755
+  (std::fs::set_permissions (&file) perms).expect "permissions set"
+  ()
+
+-- Everything `undo` restores, as text: HEAD and its branch, every index entry
+-- (mode, blob, stage, path), and every file in the work tree that git does
+-- not ignore, by mode and content hash.
+pub state : &Path -> String
+state dir =
+  head = git dir (&["rev-parse", "HEAD"])
+  branch = git dir (&["symbolic-ref", "HEAD"])
+  index = git dir (&["ls-files", "-s"])
+  listed = git dir (&["ls-files", "-z", "-c", "-o", "--exclude-standard"])
+  mut paths = ((listed.split '\0').filter (\p -> !p.is_empty ())).collect () : Vec (&str)
+  paths.sort ()
+  paths.dedup ()
+  mut files = String::new ()
+  mut it = paths.iter ()
+  loop
+    Some p = it.next () else break
+    files.push_str (&file_line dir p)
+  "head {head}branch {branch}index\n{index}files\n{files}"
+
+file_line : &Path -> &str -> String
+file_line dir path =
+  file = dir.join path
+  | file.exists () =
+    mode = ((std::fs::metadata (&file)).expect "metadata").permissions ().mode () & 0o777
+    hash = git dir (&["hash-object", "--no-filters", path])
+    "{path} {mode} {hash}"
+  | _              = "{path} gone\n"

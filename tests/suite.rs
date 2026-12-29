@@ -9,10 +9,10 @@
 
 macro_rules! voltaic {
     ($($name:ident),*) => {$(
-        mod $name {
+        pub mod $name {
             include!(concat!(env!("OUT_DIR"), "/tests/", stringify!($name), ".rs"));
         }
     )*};
 }
 
-voltaic!(cli);
+voltaic!(fixture, accept, cli);

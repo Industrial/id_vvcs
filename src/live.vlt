@@ -1,19 +1,19 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, programs, files and
+-- stdin. Plus the program edge: one layer that provides them, and `start`,
+-- which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
 -- real machine; the program is tested on in-memory capabilities in `app.vlt`.
 
-import std::io::Write
-import std::process::ExitCode
+import std::io::{BufRead, Write}
+import std::process::{ExitCode, Stdio}
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
 
-import id_effect::{Effect, Layer, Never, sync}
+import id_effect::{Effect, Layer, Never, suspend, sync}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::ports::{AppEnv, Call, Exit, Exiting, FileSystem, Files, Input, Printer, Proc, Ran, Reading, Running, Stderr, Stdout, env, settle}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -48,6 +48,84 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+-- Programs, with stdin closed and their output collected.
+data LiveProc = LiveProc
+
+instance Running LiveProc
+  run : &Self -> Call -> Effect Ran Never
+  run it call = sync $ move \-> spawned call
+
+spawned : Call -> Ran
+spawned call =
+  mut c = std::process::Command::new (&call.program)
+  c.args (&call.args)
+  c.current_dir (&call.dir)
+  c.stdin (Stdio::null ())
+  mut it = call.env.iter ()
+  loop
+    Some kv = it.next () else break
+    c.env (&kv.0) (&kv.1)
+  result = c.output ()
+  | result is Ok o  = Ran {
+    code = o.status.code ().unwrap_or (-1),
+    out = (String::from_utf8_lossy (&o.stdout)).into_owned (),
+    err = (String::from_utf8_lossy (&o.stderr)).into_owned (),
+  }
+  | result is Err e = Ran {
+    code = -1,
+    out = String::new (),
+    err = "{call.program}: {e}",
+  }
+
+data LiveFiles = LiveFiles
+
+instance FileSystem LiveFiles
+  copy : &Self -> String -> String -> Effect () String
+  copy it from to = suspend $ move \-> settle (((std::fs::copy (&from) (&to)).map (\_ -> ())).map_err (\e -> "copying {from}: {e}"))
+  write : &Self -> String -> String -> Effect () String
+  write it path text = suspend $ move \-> settle (put path text false)
+  append : &Self -> String -> String -> Effect () String
+  append it path text = suspend $ move \-> settle (put path text true)
+  remove : &Self -> String -> Effect () Never
+  remove it path = sync $ move \-> removed path
+  exists : &Self -> String -> Effect bool Never
+  exists it path = sync $ move \-> (std::path::Path::new (&path)).exists ()
+
+removed : String -> ()
+removed path =
+  (std::fs::remove_file (&path)).ok ()
+  ()
+
+-- Written (or appended to), its directory made first.
+put : String -> String -> bool -> Result () String
+put path text more =
+  file = std::path::Path::new (&path)
+  | file.parent () is Some dir = ((std::fs::create_dir_all dir).map_err (\e -> "{path}: {e}"))?
+
+  mut options = std::fs::OpenOptions::new ()
+  options.create true
+  | more =
+    options.append true
+    ()
+  | _    =
+    options.write true
+    options.truncate true
+    ()
+  mut f = ((options.open file).map_err (\e -> "{path}: {e}"))?
+  (f.write_all (text.as_bytes ())).map_err (\e -> "{path}: {e}")
+
+data StdinLines = StdinLines
+
+instance Reading StdinLines
+  line : &Self -> Effect (Option String) Never
+  line it = sync $ move \-> next_line ()
+
+next_line : Option String
+next_line =
+  mut line = String::new ()
+  | (std::io::stdin ().lock ()).read_line (&mut line) is Ok n && n > 0 = Some line
+  | _                                                                   = None
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,6 +136,12 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Proc {
+  inner = Arc::new LiveProc,
+}) (Files {
+  inner = Arc::new LiveFiles,
+}) (Input {
+  inner = Arc::new StdinLines,
 })
 
 -- The program, on the live environment, with this process's arguments.
@@ -67,6 +151,18 @@ start =
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
   _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
+
+@cfg test
+ran_ok : given <A> id_effect::Exit A Never -> A
+ran_ok exit =
+  | exit is id_effect::Exit::Success a = a
+  | _                                  = panic! \-> "an infallible effect failed"
+
+@cfg test
+done : given <A> id_effect::Exit A String -> Result A String
+done exit =
+  | exit is id_effect::Exit::Success a = Ok a
+  | _                                  = Err ("failed".to_string ())
 
 test "the live capabilities print and keep the status"
   out = (StdoutPrinter.print (String::new ())).block_on ()
@@ -80,3 +176,42 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "programs run with their environment; one that does not exist is code -1"
+  call = Call {
+    program = "sh".to_string (),
+    args = ["-c".to_string (), "printf \"$V\"; echo e >&2; exit 3".to_string ()].to_vec (),
+    env = [("V".to_string (), "v".to_string ())].to_vec (),
+    dir = "/".to_string (),
+  }
+  r = ran_ok $ (LiveProc.run call).block_on ()
+  assert_eq! \-> r.code \-> 3
+  assert_eq! \-> r.out \-> "v"
+  assert_eq! \-> r.err \-> "e\n"
+  missing = Call {
+    program = "/nonexistent/vvcs-test".to_string (),
+    args = Vec::new (),
+    env = Vec::new (),
+    dir = "/".to_string (),
+  }
+  m = ran_ok $ (LiveProc.run missing).block_on ()
+  assert_eq! \-> m.code \-> -1
+  assert! \-> m.err.starts_with "/nonexistent/vvcs-test: " \-> "{m.err}"
+
+test "files: write makes the directory, append, copy, exists, remove"
+  dir = (std::env::temp_dir ()).join "vvcs-live-{std::process::id ()}"
+  (std::fs::remove_dir_all (&dir)).ok ()
+  base = dir.to_string_lossy ().into_owned ()
+  a = "{base}/x/a"
+  b = "{base}/b"
+  assert_eq! \-> done ((LiveFiles.write (a.clone ()) ("1".to_string ())).block_on ()) \-> Ok (())
+  assert_eq! \-> done ((LiveFiles.append (a.clone ()) ("2".to_string ())).block_on ()) \-> Ok (())
+  assert_eq! \-> done ((LiveFiles.write (a.clone ()) ("12".to_string ())).block_on ()) \-> Ok (())
+  assert_eq! \-> done ((LiveFiles.copy (a.clone ()) (b.clone ())).block_on ()) \-> Ok (())
+  assert_eq! \-> (std::fs::read_to_string (&b)).ok () \-> Some ("12".to_string ())
+  assert! \-> ran_ok ((LiveFiles.exists (b.clone ())).block_on ())
+  ran_ok $ (LiveFiles.remove (b.clone ())).block_on ()
+  assert! \-> !(ran_ok ((LiveFiles.exists (b.clone ())).block_on ()))
+  assert! \-> (done ((LiveFiles.copy (b.clone ()) (a.clone ())).block_on ())).is_err ()
+  assert! \-> (put ("/proc/vvcs-no/x".to_string ()) (String::new ()) false).is_err ()
+  (std::fs::remove_dir_all (&dir)).ok ()

@@ -1,0 +1,157 @@
+-- The acceptance criteria, on temporary repositories: a commit of some paths
+-- leaves every other staged and unstaged change exactly as it was (content and
+-- staged-ness), and undo restores a snapshot byte for byte.
+
+import crate::fixture::{err, executable, fresh, git, git_run, gone, out, put, put_bytes, read, state, vvcs}
+
+-- What a commit must not touch: the index entries, the staged and the unstaged
+-- diffs of the other paths, the untracked file.
+others : &std::path::Path -> String
+others dir =
+  index = git dir (&["ls-files", "-s", "--", "b", "c", "d", "f"])
+  cached = git dir (&["diff", "--cached", "--", "b", "c", "d", "f"])
+  worktree = git dir (&["diff", "--", "b", "c", "d", "f"])
+  e = read dir "e"
+  "{index}--cached\n{cached}--worktree\n{worktree}--e\n{e}"
+
+test "commit PATH commits that path only; others keep content and staged-ness; no hook runs"
+  dir = fresh "only"
+  put (&dir) "a" "a1\n"
+  put (&dir) "b" "b1\n"
+  put (&dir) "c" "c1\n"
+  put (&dir) "d" "d1\n"
+  git (&dir) (&["add", "a", "b", "c", "d"])
+  git (&dir) (&["commit", "-q", "-m", "base"])
+  -- A hook that would stash everything and refuse the commit.
+  put (&dir) ".git/hooks/pre-commit" "#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/hooked\"\ngit stash -q\nexit 1\n"
+  executable (&dir) ".git/hooks/pre-commit"
+  put (&dir) ".git/hooks/post-commit" "#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/hooked\"\n"
+  executable (&dir) ".git/hooks/post-commit"
+  put (&dir) "a" "a2\n"
+  put (&dir) "b" "b2\n"
+  git (&dir) (&["add", "b"])
+  put (&dir) "c" "c2\n"
+  put (&dir) "d" "d2\n"
+  git (&dir) (&["add", "d"])
+  put (&dir) "d" "d3\n"
+  put (&dir) "e" "e1\n"
+  put (&dir) "f" "f1\n"
+  git (&dir) (&["add", "f"])
+  before = others (&dir)
+  head = git (&dir) (&["rev-parse", "HEAD"])
+  o = vvcs (&dir) (&["commit", "-m", "a only", "a"])
+  assert_eq! \-> o.status.code () \-> Some 0 \-> "{err (&o)}"
+  assert! \-> (out (&o)).starts_with "committed " \-> "{out (&o)}"
+  assert_eq! \-> others (&dir) \-> before
+  changed = git (&dir) (&["diff-tree", "-r", "--name-only", "--no-commit-id", "HEAD"])
+  assert_eq! \-> changed \-> "a\n"
+  assert_eq! \-> git (&dir) (&["show", "HEAD:a"]) \-> "a2\n"
+  assert_eq! \-> git (&dir) (&["rev-parse", "HEAD~1"]) \-> head
+  assert_eq! \-> git (&dir) (&["status", "--porcelain", "--", "a"]) \-> ""
+  assert! \-> !(dir.join "hooked").exists () \-> "a hook ran"
+  assert_eq! \-> (git (&dir) (&["stash", "list"])) \-> ""
+  -- A new file and a directory of them commit too.
+  put (&dir) "new/x" "x\n"
+  n = vvcs (&dir) (&["commit", "-m", "new", "new"])
+  assert_eq! \-> n.status.code () \-> Some 0 \-> "{err (&n)}"
+  assert_eq! \-> others (&dir) \-> before
+  assert_eq! \-> git (&dir) (&["show", "HEAD:new/x"]) \-> "x\n"
+  -- Nothing to commit is an error, and still nothing else changes.
+  none = vvcs (&dir) (&["commit", "-m", "again", "a"])
+  assert_eq! \-> none.status.code () \-> Some 1
+  assert_eq! \-> others (&dir) \-> before
+  gone (&dir)
+
+test "the repo's formatter runs on the paths before the commit; a failing linter stops it"
+  dir = fresh "checks"
+  put (&dir) "fmt.sh" "#!/bin/sh\nfor f in \"$@\"; do tr a-z A-Z < \"$f\" > \"$f.t\" && mv \"$f.t\" \"$f\"; done\n"
+  executable (&dir) "fmt.sh"
+  git (&dir) (&["config", "vvcs.format", "./fmt.sh"])
+  put (&dir) "x" "low\n"
+  put (&dir) "y" "untouched\n"
+  o = vvcs (&dir) (&["commit", "-m", "x", "x"])
+  assert_eq! \-> o.status.code () \-> Some 0 \-> "{err (&o)}"
+  assert_eq! \-> git (&dir) (&["show", "HEAD:x"]) \-> "LOW\n"
+  assert_eq! \-> read (&dir) "y" \-> "untouched\n"
+  put (&dir) ".vvcs.config" "[vvcs]\n\tlint = false\n"
+  put (&dir) "x" "two\n"
+  head = git (&dir) (&["rev-parse", "HEAD"])
+  stopped = vvcs (&dir) (&["commit", "-m", "x2", "x"])
+  assert_eq! \-> stopped.status.code () \-> Some 1
+  assert! \-> (err (&stopped)).contains "vvcs.lint `false` failed" \-> "{err (&stopped)}"
+  assert_eq! \-> git (&dir) (&["rev-parse", "HEAD"]) \-> head
+  skipped = vvcs (&dir) (&["commit", "--no-check", "-m", "x2", "x"])
+  assert_eq! \-> skipped.status.code () \-> Some 0 \-> "{err (&skipped)}"
+  assert_eq! \-> git (&dir) (&["show", "HEAD:x"]) \-> "TWO\n"
+  gone (&dir)
+
+@cfg test
+bytes : Vec u8
+bytes = ((std::ops::RangeInclusive::new 0 255).collect () : Vec u8)
+
+test "undo restores HEAD, index and work tree byte for byte; ignored files are left alone; undo is undoable"
+  dir = fresh "undo"
+  put (&dir) ".gitignore" "*.log\n"
+  put (&dir) "a" "a1\n"
+  put (&dir) "b" "b1\n"
+  put_bytes (&dir) "bin" (&bytes ())
+  put (&dir) "x.sh" "#!/bin/sh\n"
+  executable (&dir) "x.sh"
+  git (&dir) (&["add", "-A"])
+  git (&dir) (&["commit", "-q", "-m", "base"])
+  -- The state S: staged, unstaged, both, untracked, staged-new, deleted, ignored.
+  put (&dir) "a" "a2\n"
+  git (&dir) (&["add", "a"])
+  put (&dir) "b" "b2\n"
+  mut more = bytes ()
+  more.push 0
+  put_bytes (&dir) "bin" (&more)
+  git (&dir) (&["add", "bin"])
+  more.push 1
+  put_bytes (&dir) "bin" (&more)
+  put (&dir) "u/untracked" "u\n"
+  put (&dir) "n" "n\n"
+  git (&dir) (&["add", "n"])
+  (std::fs::remove_file (dir.join "x.sh")).expect "removed"
+  put (&dir) "keep.log" "before\n"
+  s = state (&dir)
+  c = vvcs (&dir) (&["commit", "-m", "b", "b"])
+  assert_eq! \-> c.status.code () \-> Some 0 \-> "{err (&c)}"
+  -- Mess: more commits, files changed, added, removed, staged.
+  put (&dir) "a" "a3\n"
+  put (&dir) "w" "w\n"
+  (std::fs::remove_dir_all (dir.join "u")).expect "removed"
+  git (&dir) (&["add", "-A"])
+  git (&dir) (&["commit", "-q", "-m", "mess"])
+  put (&dir) "n" "n2\n"
+  put (&dir) "keep.log" "after\n"
+  messed = state (&dir)
+  log = vvcs (&dir) (&["log"])
+  assert! \-> (out (&log)).starts_with "1  " && (out (&log)).contains "commit: b" \-> "{out (&log)}"
+  u = vvcs (&dir) (&["undo", "1"])
+  assert_eq! \-> u.status.code () \-> Some 0 \-> "{err (&u)}"
+  assert_eq! \-> state (&dir) \-> s
+  assert_eq! \-> (std::fs::read (dir.join "bin")).expect "bin" \-> more
+  assert_eq! \-> read (&dir) "keep.log" \-> "after\n"
+  assert! \-> (out (&u)).contains "this undo is op 2" \-> "{out (&u)}"
+  -- The undo itself is op 2: undoing it is the messed state again.
+  back = vvcs (&dir) (&["undo"])
+  assert_eq! \-> back.status.code () \-> Some 0 \-> "{err (&back)}"
+  assert_eq! \-> state (&dir) \-> messed
+  three = vvcs (&dir) (&["log", "1"])
+  assert! \-> (out (&three)).starts_with "3  " \-> "{out (&three)}"
+  gone (&dir)
+
+test "undo restores a detached HEAD, and a branch that did not exist yet"
+  dir = fresh "detached"
+  head = git (&dir) (&["rev-parse", "HEAD"])
+  git (&dir) (&["checkout", "-q", "--detach"])
+  put (&dir) "z" "z\n"
+  o = vvcs (&dir) (&["commit", "-m", "z", "z"])
+  assert_eq! \-> o.status.code () \-> Some 0 \-> "{err (&o)}"
+  u = vvcs (&dir) (&["undo"])
+  assert_eq! \-> u.status.code () \-> Some 0 \-> "{err (&u)}"
+  assert_eq! \-> git (&dir) (&["rev-parse", "HEAD"]) \-> head
+  assert! \-> !((git_run (&dir) (&["symbolic-ref", "-q", "HEAD"])).status.success ())
+  assert_eq! \-> read (&dir) "z" \-> "z\n"
+  gone (&dir)
