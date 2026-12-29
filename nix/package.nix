@@ -3,6 +3,7 @@
 {
   lib,
   rustPlatform,
+  git,
 }: let
   manifest = (lib.importTOML ../Cargo.toml).package;
 in
@@ -14,8 +15,10 @@ in
       fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src ../tests];
     };
     cargoLock.lockFile = ../Cargo.lock;
-    # The tests are the Voltaic `test` blocks and the binary itself (tests/vlt/cli.vlt).
+    # The tests are the Voltaic `test` blocks and the binary itself (tests/vlt).
     doCheck = true;
+    # The tests run git on temporary repositories.
+    nativeCheckInputs = [git];
     meta = {
       inherit (manifest) description;
       homepage = manifest.repository;
