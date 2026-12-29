@@ -10,11 +10,13 @@ binary `vvcs`) and a flake (package, overlay, checks). It is part of a set of
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: every way the program touches the world |
+| `src/status.vlt`, `src/oplog.vlt`, `src/layout.vlt`, `src/mcp.vlt` | Pure: status, the operation log, paths and config, the MCP wire |
+| `src/ports.vlt` | The capabilities: every way the program touches the world (output, exit, programs, files, stdin) |
+| `src/vcs.vlt` | The operations, sequenced over the capabilities |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt` | Tests of the binary itself |
+| `tests/vlt` | Tests of the binary itself, on temporary repositories (`accept.vlt`: the acceptance criteria) |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |

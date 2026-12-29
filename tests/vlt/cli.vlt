@@ -1,38 +1,83 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: its exit codes, status, worktrees and the MCP server, on
+-- temporary repositories.
 
-import std::process::{Command, Output}
-
-const BIN : &str = env! \-> "CARGO_BIN_EXE_vvcs"
+import crate::fixture::{err, fresh, git, gone, out, put, read, vvcs, vvcs_fed}
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
-  mut c = Command::new BIN
-  c.args args
-  (c.output ()).expect "the binary runs"
-
-out : &Output -> String
-out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
-
-err : &Output -> String
-err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
-
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
-
-test "--version says the crate's version"
-  v = run (&["--version"])
+test "--version, --help, and a bad command line"
+  here = std::env::temp_dir ()
+  v = vvcs (&here) (&["--version"])
   assert_eq! \-> v.status.code () \-> Some 0
   assert_eq! \-> out (&v) \-> format! \-> "vvcs {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  h = vvcs (&here) (&["--help"])
+  assert! \-> (out (&h)).starts_with "usage: vvcs" \-> "{out (&h)}"
+  bad = vvcs (&here) (&["--loud"])
   assert_eq! \-> bad.status.code () \-> Some 2
-  assert_eq! \-> out (&bad) \-> ""
   assert! \-> (err (&bad)).contains "usage: vvcs" \-> "{err (&bad)}"
+
+test "outside a repository: exit 1, git's reason"
+  dir = (std::env::temp_dir ()).join "vvcs-test-norepo-{std::process::id ()}"
+  (std::fs::create_dir_all (&dir)).expect "a directory"
+  o = vvcs (&dir) (&["status"])
+  assert_eq! \-> o.status.code () \-> Some 1
+  assert! \-> (err (&o)).starts_with "vvcs: git status failed" \-> "{err (&o)}"
+  gone (&dir)
+
+test "status: branch, staged, unstaged, untracked"
+  dir = fresh "status"
+  put (&dir) "seed.txt" "changed\n"
+  put (&dir) "s" "s\n"
+  git (&dir) (&["add", "s"])
+  put (&dir) "u" "u\n"
+  o = vvcs (&dir) (&["status"])
+  assert_eq! \-> o.status.code () \-> Some 0 \-> "{err (&o)}"
+  text = out (&o)
+  assert! \-> text.starts_with "branch main at " \-> "{text}"
+  assert! \-> text.contains "staged 1: A s\nunstaged 1: M seed.txt\nuntracked 1: u\n" \-> "{text}"
+  gone (&dir)
+
+test "worktree new and rm: under .tmp/wt, excluded, the shared cargo target, the branch kept"
+  dir = fresh "wt"
+  o = vvcs (&dir) (&["worktree", "new", "feat/x"])
+  assert_eq! \-> o.status.code () \-> Some 0 \-> "{err (&o)}"
+  wt = dir.join ".tmp/wt/feat-x"
+  assert! \-> (wt.join "seed.txt").exists ()
+  assert! \-> (read (&dir) ".git/info/exclude").contains "/.tmp/"
+  assert! \-> (read (&dir) ".tmp/wt/.cargo/config.toml").contains "target-dir"
+  clean = vvcs (&dir) (&["status"])
+  assert! \-> (out (&clean)).contains "clean" \-> "{out (&clean)}"
+  wt_text = wt.to_string_lossy ().into_owned ()
+  inside = vvcs (&dir) (&["-C", &wt_text, "status"])
+  assert! \-> (out (&inside)).starts_with "branch feat/x " \-> "{out (&inside)}"
+  put (&wt) "dirty" "d\n"
+  refused = vvcs (&dir) (&["worktree", "rm", "feat/x"])
+  assert_eq! \-> refused.status.code () \-> Some 1
+  assert! \-> wt.exists ()
+  forced = vvcs (&dir) (&["worktree", "rm", "feat/x", "--force"])
+  assert_eq! \-> forced.status.code () \-> Some 0 \-> "{err (&forced)}"
+  assert! \-> !(wt.exists ())
+  assert_eq! \-> git (&dir) (&["branch", "--list", "feat/x"]) \-> "  feat/x\n"
+  -- The worktree's last state is an operation: back in a new worktree, undo brings the file back.
+  again = vvcs (&dir) (&["worktree", "new", "feat/x"])
+  assert! \-> (out (&again)).contains "existing branch feat/x" \-> "{out (&again)}"
+  ops = vvcs (&wt) (&["log"])
+  first = ((((out (&ops)).split_whitespace ()).next ()).unwrap_or "").to_string ()
+  u = vvcs (&wt) (&["undo", &first])
+  assert_eq! \-> u.status.code () \-> Some 0 \-> "{err (&u)} {out (&ops)}"
+  assert_eq! \-> read (&wt) "dirty" \-> "d\n"
+  gone (&dir)
+
+test "the MCP server over stdio"
+  dir = fresh "mcp"
+  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"status\"}}}}\n{{nope\n"
+  o = vvcs_fed (&dir) (&["mcp"]) lines
+  assert_eq! \-> o.status.code () \-> Some 0
+  text = out (&o)
+  ls = (text.lines ()).collect () : Vec (&str)
+  assert_eq! \-> ls.len () \-> 4 \-> "{text}"
+  assert! \-> ls[3].contains "-32700" \-> "{text}"
+  assert! \-> ls[0].contains "\"name\":\"vvcs\"" \-> "{text}"
+  assert! \-> ls[1].contains "worktree_new" \-> "{text}"
+  assert! \-> ls[2].contains "branch main at" && ls[2].contains "\"isError\":false" \-> "{text}"
+  gone (&dir)

@@ -1,42 +1,192 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vvcs [NAME]\n       vvcs --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vvcs [-C DIR] COMMAND\n  status                       branch, ahead/behind, staged/unstaged/untracked paths\n  commit -m MSG [--no-check] [--] PATH...\n                               commit exactly PATH..., nothing else; no git hooks run;\n                               the repo's vvcs.format/vvcs.lint commands run on PATH... first\n  log [N]                      the last N operations of this checkout (default 20)\n  undo [OP]                    restore HEAD, index and work tree to before operation OP (default: the last)\n  worktree new BRANCH [BASE]   a worktree under .tmp/wt/, the shared cargo target\n  worktree rm BRANCH [--force] remove it (the branch is kept)\n  mcp                          the MCP server on stdio\n  --version | --help"
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Status
+  | Commit (Vec String) String bool
+  | Log usize
+  | Undo (Option u64)
+  | WorktreeNew String (Option String)
+  | WorktreeRm String bool
+  | Mcp
   | Help
   | Version
 
--- The arguments after the program's name.
-pub parse_args : &[String] -> Result Command String
-parse_args args =
-  first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
+-- What to do, and where: `-C DIR`, or the working directory (".").
+@derive Debug Clone PartialEq Eq
+pub data Invocation
+  pub dir     String
+  pub command Command
 
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+-- The operations shown by `log` when no N is given.
+pub const LOG_DEFAULT : usize = 20
+
+-- The arguments after the program's name.
+pub parse_args : &[String] -> Result Invocation String
+parse_args args =
+  | args.len () >= 2 && args[0] == "-C" =
+    command = (parse_command (&args[2..args.len ()]))?
+    Ok $ Invocation {
+      dir = args[1].clone (),
+      command,
+    }
+  | _                                   =
+    command = (parse_command args)?
+    Ok $ Invocation {
+      dir = ".".to_string (),
+      command,
+    }
+
+parse_command : &[String] -> Result Command String
+parse_command args =
+  first = (args.first ()).map_or "" (\a -> a.as_str ())
+  rest  = &args[(args.len ()).min 1..args.len ()]
+  | first == "--help" || first == "-h" || first == "help" = Ok Command::Help
+  | first == "--version"                                 = Ok Command::Version
+  | first == "status"                                    = none_after "status" rest Command::Status
+  | first == "mcp"                                       = none_after "mcp" rest Command::Mcp
+  | first == "commit"                                    = parse_commit rest
+  | first == "log"                                       = parse_log rest
+  | first == "undo"                                      = parse_undo rest
+  | first == "worktree"                                  = parse_worktree rest
+  | first.is_empty ()                                    = Err ("a command is needed".to_string ())
+  | first.starts_with '-'                                = Err "no option named {first}"
+  | _                                                    = Err "no command named {first}"
+
+none_after : &str -> &[String] -> Command -> Result Command String
+none_after name rest command =
+  | rest.is_empty () = Ok command
+  | _                = Err "{name} takes no arguments"
+
+-- `commit -m MSG [--no-check] [--] PATH...`, flags in any order before `--`.
+parse_commit : &[String] -> Result Command String
+parse_commit args =
+  mut message = None : Option String
+  mut check = true
+  mut paths = Vec::new () : Vec String
+  mut literal = false
+  mut problem = None : Option String
+  mut i = 0
+  loop
+    | i >= args.len () || problem.is_some () =
+      break
+    a = args[i].clone ()
+    | literal                         = paths.push a
+    | a == "--"                       = literal := true
+    | a == "--no-check"               = check := false
+    | a == "-m" || a == "--message"   =
+      | i + 1 < args.len () =
+        message := Some (args[i + 1].clone ())
+        i += 1
+      | _                   = problem := Some ("-m needs a message".to_string ())
+    | a.starts_with '-' && a.len () > 1 = problem := Some ("no option named {a}")
+    | _                               = paths.push a
+    i += 1
+  | problem is Some why = Err why
+  | _                   =
+    named = message.is_some ()
+    text  = message.unwrap_or_default ()
+    | !named                    = Err ("commit needs -m MESSAGE".to_string ())
+    | text.trim ().is_empty ()  = Err ("commit needs a non-empty message".to_string ())
+    | paths.is_empty ()         = Err ("commit needs the paths to commit".to_string ())
+    | _                         = Ok $ Command::Commit paths text check
+
+parse_log : &[String] -> Result Command String
+parse_log args =
+  | args.is_empty () = Ok $ Command::Log LOG_DEFAULT
+  | args.len () == 1 =
+    | args[0].parse () is Ok n = Ok $ Command::Log n
+    | _                        = Err "log takes a count, not {args[0]}"
+  | _                = Err ("log takes one count at most".to_string ())
+
+parse_undo : &[String] -> Result Command String
+parse_undo args =
+  | args.is_empty () = Ok $ Command::Undo None
+  | args.len () == 1 =
+    | args[0].parse () is Ok n = Ok $ Command::Undo (Some n)
+    | _                        = Err "undo takes an operation number, not {args[0]}"
+  | _                = Err ("undo takes one operation number at most".to_string ())
+
+parse_worktree : &[String] -> Result Command String
+parse_worktree args =
+  sub = (args.first ()).map_or "" (\a -> a.as_str ())
+  rest = &args[(args.len ()).min 1..args.len ()]
+  | sub == "new" = parse_new rest
+  | sub == "rm"  = parse_rm rest
+  | _            = Err ("worktree new BRANCH [BASE] | worktree rm BRANCH [--force]".to_string ())
+
+parse_new : &[String] -> Result Command String
+parse_new args =
+  | args.len () == 1 && branch_ok (&args[0]) = Ok $ Command::WorktreeNew (args[0].clone ()) None
+  | args.len () == 2 && branch_ok (&args[0]) = Ok $ Command::WorktreeNew (args[0].clone ()) (Some (args[1].clone ()))
+  | _                                        = Err ("worktree new BRANCH [BASE]".to_string ())
+
+parse_rm : &[String] -> Result Command String
+parse_rm args =
+  force = args.iter ().any (\a -> a == "--force")
+  names = (args.iter ().filter (\a -> *a != "--force")).collect () : Vec (&String)
+  | names.len () == 1 && branch_ok (names[0]) = Ok $ Command::WorktreeRm (names[0].clone ()) force
+  | _                                         = Err ("worktree rm BRANCH [--force]".to_string ())
+
+-- A branch name vvcs will put in a path: no leading dash, no `..`, no spaces.
+pub branch_ok : &str -> bool
+branch_ok name = !name.is_empty () && !(name.starts_with '-') && !(name.contains "..") && !(name.contains ' ') && !(name.starts_with '/')
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+@cfg test
+cmd : &[&str] -> Result Command String
+cmd xs = (parse_args (&words xs)).map (\i -> i.command)
 
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+test "status, log, undo, mcp, help and version"
+  assert_eq! \-> cmd (&["status"]) \-> Ok Command::Status
+  assert_eq! \-> cmd (&["mcp"]) \-> Ok Command::Mcp
+  assert_eq! \-> cmd (&["log"]) \-> Ok (Command::Log 20)
+  assert_eq! \-> cmd (&["log", "3"]) \-> Ok (Command::Log 3)
+  assert_eq! \-> cmd (&["undo"]) \-> Ok (Command::Undo None)
+  assert_eq! \-> cmd (&["undo", "7"]) \-> Ok (Command::Undo (Some 7))
+  assert_eq! \-> cmd (&["--help"]) \-> Ok Command::Help
+  assert_eq! \-> cmd (&["-h"]) \-> Ok Command::Help
+  assert_eq! \-> cmd (&["--version"]) \-> Ok Command::Version
 
-test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+test "-C names the directory"
+  i = (parse_args (&words (&["-C", "/r", "status"]))).expect "parsed"
+  assert_eq! \-> i.dir \-> "/r"
+  j = (parse_args (&words (&["status"]))).expect "parsed"
+  assert_eq! \-> j.dir \-> "."
+
+test "commit: message, paths, --no-check, --"
+  assert_eq! \-> cmd (&["commit", "-m", "x", "a", "b"]) \-> Ok (Command::Commit (words (&["a", "b"])) ("x".to_string ()) true)
+  assert_eq! \-> cmd (&["commit", "a", "--no-check", "--message", "x"]) \-> Ok (Command::Commit (words (&["a"])) ("x".to_string ()) false)
+  assert_eq! \-> cmd (&["commit", "-m", "x", "--", "-odd"]) \-> Ok (Command::Commit (words (&["-odd"])) ("x".to_string ()) true)
+
+test "commit: what is refused"
+  assert_eq! \-> cmd (&["commit", "a"]) \-> Err ("commit needs -m MESSAGE".to_string ())
+  assert_eq! \-> cmd (&["commit", "-m", " ", "a"]) \-> Err ("commit needs a non-empty message".to_string ())
+  assert_eq! \-> cmd (&["commit", "-m", "x"]) \-> Err ("commit needs the paths to commit".to_string ())
+  assert_eq! \-> cmd (&["commit", "-m"]) \-> Err ("-m needs a message".to_string ())
+  assert_eq! \-> cmd (&["commit", "-m", "x", "-a"]) \-> Err ("no option named -a".to_string ())
+
+test "worktree new and rm"
+  assert_eq! \-> cmd (&["worktree", "new", "f/x"]) \-> Ok (Command::WorktreeNew ("f/x".to_string ()) None)
+  assert_eq! \-> cmd (&["worktree", "new", "f", "main"]) \-> Ok (Command::WorktreeNew ("f".to_string ()) (Some ("main".to_string ())))
+  assert_eq! \-> cmd (&["worktree", "rm", "f", "--force"]) \-> Ok (Command::WorktreeRm ("f".to_string ()) true)
+  assert_eq! \-> cmd (&["worktree", "rm", "f"]) \-> Ok (Command::WorktreeRm ("f".to_string ()) false)
+  assert! \-> (cmd (&["worktree", "new", "../x"])).is_err ()
+  assert! \-> (cmd (&["worktree", "new"])).is_err ()
+  assert! \-> (cmd (&["worktree", "rm"])).is_err ()
+  assert! \-> (cmd (&["worktree", "mv"])).is_err ()
+
+test "what else is refused, and why"
+  assert_eq! \-> cmd (&[]) \-> Err ("a command is needed".to_string ())
+  assert_eq! \-> cmd (&["--loud"]) \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> cmd (&["push"]) \-> Err ("no command named push".to_string ())
+  assert_eq! \-> cmd (&["status", "x"]) \-> Err ("status takes no arguments".to_string ())
+  assert_eq! \-> cmd (&["log", "x"]) \-> Err ("log takes a count, not x".to_string ())
+  assert_eq! \-> cmd (&["log", "1", "2"]) \-> Err ("log takes one count at most".to_string ())
+  assert_eq! \-> cmd (&["undo", "x"]) \-> Err ("undo takes an operation number, not x".to_string ())
+  assert_eq! \-> cmd (&["undo", "1", "2"]) \-> Err ("undo takes one operation number at most".to_string ())

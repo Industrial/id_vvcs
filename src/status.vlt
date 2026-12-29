@@ -1,0 +1,136 @@
+-- `git status --porcelain=v2 --branch -z --untracked-files=all`, read and
+-- said in a few lines (pure).
+
+-- At most this many paths per line; the rest is counted.
+pub const SHOWN : usize = 30
+
+@derive Debug Clone PartialEq Eq Default
+pub data Status
+  pub branch     String
+  pub oid        String
+  pub upstream   String
+  pub ahead      u64
+  pub behind     u64
+  pub staged     (Vec (char, String))
+  pub unstaged   (Vec (char, String))
+  pub untracked  (Vec String)
+  pub conflicted (Vec String)
+
+-- The path field of an entry: the rest after `skip` space-separated fields.
+field_from : &str -> usize -> String
+field_from entry skip = ((entry.splitn (skip + 1) ' ').nth skip).map_or (String::new ()) (\p -> p.to_string ())
+
+-- One changed entry (`1` or `2`): XY are the index and work tree columns.
+changed : &mut Status -> &str -> String -> ()
+changed s entry path =
+  codes = (((entry.chars ()).skip 2).take 2).collect () : Vec char
+  x = (codes.first ()).copied ().unwrap_or '.'
+  y = (codes.get 1).copied ().unwrap_or '.'
+  | x != '.' = s.staged.push (x, path.clone ())
+
+  | y != '.' = s.unstaged.push (y, path)
+  ()
+
+header : &mut Status -> &str -> ()
+header s line =
+  | line.starts_with "# branch.oid "      = s.oid := field_from line 2
+  | line.starts_with "# branch.head "     = s.branch := field_from line 2
+  | line.starts_with "# branch.upstream " = s.upstream := field_from line 2
+  | line.starts_with "# branch.ab "       =
+    ab = field_from line 2
+    parts = (ab.split ' ').collect () : Vec (&str)
+    s.ahead := ((parts.first ()).and_then (\a -> (a.trim_start_matches '+').parse ().ok ())).unwrap_or 0
+    s.behind := ((parts.get 1).and_then (\b -> (b.trim_start_matches '-').parse ().ok ())).unwrap_or 0
+  ()
+
+pub parse_status : &str -> Status
+parse_status text =
+  mut s = Status::default ()
+  mut it = (text.split '\0').filter (\f -> !f.is_empty ())
+  loop
+    Some entry = it.next () else break
+    | entry.starts_with '#'    = header (&mut s) entry
+    | entry.starts_with "1 "   = changed (&mut s) entry (field_from entry 8)
+    | entry.starts_with "2 "   =
+      changed (&mut s) entry (field_from entry 9)
+      -- The path it was renamed or copied from.
+      _from = it.next ()
+    | entry.starts_with "u "   = s.conflicted.push (field_from entry 10)
+    | entry.starts_with "? "   = s.untracked.push (field_from entry 1)
+  s
+
+short : &str -> String
+short oid = (oid.chars ().take 7).collect ()
+
+-- At most SHOWN items, then "+N more".
+listed : Vec String -> String
+listed items =
+  n = items.len ()
+  mut shown = (items.into_iter ().take SHOWN).collect () : Vec String
+  | n > SHOWN = shown.push "+{n - SHOWN} more"
+  shown.join ", "
+
+coded : &[(char, String)] -> Vec String
+coded xs = (xs.iter ().map (\p -> "{p.0} {p.1}")).collect ()
+
+branch_line : &Status -> String
+branch_line s =
+  at =
+    | s.oid == "(initial)" || s.oid.is_empty () = "no commits yet".to_string ()
+    | _                                          = "at {short (&s.oid)}"
+  name =
+    | s.branch == "(detached)" = "detached".to_string ()
+    | _                        = "branch {s.branch}"
+  track =
+    | s.upstream.is_empty () = ", no upstream".to_string ()
+    | s.ahead == 0 && s.behind == 0 = ", even with {s.upstream}"
+    | _                      = ", {s.upstream} ahead {s.ahead} behind {s.behind}"
+  "{name} {at}{track}"
+
+-- What `status` says.
+pub render_status : &Status -> String
+render_status s =
+  mut out = branch_line s
+  out.push '\n'
+  clean = s.staged.is_empty () && s.unstaged.is_empty () && s.untracked.is_empty () && s.conflicted.is_empty ()
+  | clean = out.push_str "clean\n"
+
+  | !s.conflicted.is_empty () = out.push_str (&"conflicted {s.conflicted.len ()}: {listed (s.conflicted.clone ())}\n")
+
+  | !s.staged.is_empty () = out.push_str (&"staged {s.staged.len ()}: {listed (coded (&s.staged))}\n")
+
+  | !s.unstaged.is_empty () = out.push_str (&"unstaged {s.unstaged.len ()}: {listed (coded (&s.unstaged))}\n")
+
+  | !s.untracked.is_empty () = out.push_str (&"untracked {s.untracked.len ()}: {listed (s.untracked.clone ())}\n")
+  out
+
+@cfg test
+sample : String
+sample = (["# branch.oid 0123456789abcdef", "# branch.head main", "# branch.upstream origin/main", "# branch.ab +2 -1", "1 M. N... 100644 100644 100644 aaa bbb a.txt", "1 MM N... 100644 100644 100644 aaa bbb b c.txt", "1 .D N... 100644 100644 000000 aaa aaa d.txt", "2 R. N... 100644 100644 100644 aaa aaa R100 new.txt", "old.txt", "u UU N... 100644 100644 100644 100644 a b c u.txt", "? e.txt", ""].to_vec ()).join "\0"
+
+test "porcelain v2: branch, counts and paths"
+  s = parse_status (&sample ())
+  assert_eq! \-> s.branch \-> "main"
+  assert_eq! \-> s.ahead \-> 2
+  assert_eq! \-> s.behind \-> 1
+  assert_eq! \-> s.staged \-> [('M', "a.txt".to_string ()), ('M', "b c.txt".to_string ()), ('R', "new.txt".to_string ())].to_vec ()
+  assert_eq! \-> s.unstaged \-> [('M', "b c.txt".to_string ()), ('D', "d.txt".to_string ())].to_vec ()
+  assert_eq! \-> s.untracked \-> ["e.txt".to_string ()].to_vec ()
+  assert_eq! \-> s.conflicted \-> ["u.txt".to_string ()].to_vec ()
+
+test "rendered in a few lines"
+  text = render_status (&parse_status (&sample ()))
+  expected = "branch main at 0123456, origin/main ahead 2 behind 1\nconflicted 1: u.txt\nstaged 3: M a.txt, M b c.txt, R new.txt\nunstaged 2: M b c.txt, D d.txt\nuntracked 1: e.txt\n"
+  assert_eq! \-> text \-> expected
+
+test "clean, detached, initial, no upstream, even"
+  fresh = render_status (&parse_status ("# branch.oid (initial)\0# branch.head main\0"))
+  assert_eq! \-> fresh \-> "branch main no commits yet, no upstream\nclean\n"
+  detached = render_status (&parse_status ("# branch.oid abcdef0123\0# branch.head (detached)\0# branch.upstream o/m\0# branch.ab +0 -0\0"))
+  assert_eq! \-> detached \-> "detached at abcdef0, even with o/m\nclean\n"
+
+test "long lists are cut and counted"
+  many = ((0..35).map (\i -> "? f{i}")).collect () : Vec String
+  text = render_status (&parse_status (&many.join "\0"))
+  assert! \-> text.contains "untracked 35: f0, f1" \-> "{text}"
+  assert! \-> text.ends_with "f29, +5 more\n" \-> "{text}"

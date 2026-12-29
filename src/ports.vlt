@@ -1,11 +1,11 @@
 -- The capabilities: every way the program touches the world, as a trait whose
 -- methods return an Effect, behind a newtype that is the capability's identity
--- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
--- provide in-memory ones through the same traits.
+-- in the environment. `live.vlt` holds the real ones; the tests provide
+-- in-memory ones through the same traits (`fake.vlt`).
 
 import std::sync::Arc
 
-import id_effect::{Effect, HCons, HNil, Never, caps}
+import id_effect::{Effect, HCons, HNil, Never, caps, fail, succeed}
 
 -- Where text goes.
 pub class Printer
@@ -14,6 +14,37 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- One program run: the program, its arguments, extra environment, the directory.
+@derive Debug Clone PartialEq Eq
+pub data Call
+  pub program String
+  pub args    (Vec String)
+  pub env     (Vec (String, String))
+  pub dir     String
+
+-- What it did: the exit code (-1 when it did not start or was killed), stdout, stderr.
+@derive Debug Clone PartialEq Eq Default
+pub data Ran
+  pub code i32
+  pub out  String
+  pub err  String
+
+-- Running programs (git, the repo's formatters).
+pub class Running
+  run : &Self -> Call -> Effect Ran Never
+
+-- The few files vvcs writes itself: a temporary index, `info/exclude`, a cargo config.
+pub class FileSystem
+  copy   : &Self -> String -> String -> Effect () String
+  write  : &Self -> String -> String -> Effect () String
+  append : &Self -> String -> String -> Effect () String
+  remove : &Self -> String -> Effect () Never
+  exists : &Self -> String -> Effect bool Never
+
+-- Lines from stdin, for the MCP server: None at the end.
+pub class Reading
+  line : &Self -> Effect (Option String) Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -27,7 +58,25 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Proc = Proc
+  pub inner (Arc (dyn Running + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+@derive Clone
+pub newtype Files = Files
+  pub inner (Arc (dyn FileSystem + Send + Sync))
+
+@derive Clone
+pub newtype Input = Input
+  pub inner (Arc (dyn Reading + Send + Sync))
+
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Proc, Files, Input)
+
+pub env : Stdout -> Stderr -> Exit -> Proc -> Files -> Input -> AppEnv
+env out err exit p f i = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new p) (HCons (Arc::new f) (HCons (Arc::new i) HNil)))))
+
+-- A Result as an effect, for capabilities that can fail.
+pub settle : given <A: Send + 'static> Result A String -> Effect A String
+settle r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e

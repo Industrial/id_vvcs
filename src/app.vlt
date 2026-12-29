@@ -1,45 +1,30 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`: the command line or the
+-- MCP server to an operation of `vcs.vlt`, its text on stdout (or stderr),
+-- and the exit status. The tests run it on in-memory capabilities.
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Effect, Need, Never, Schedule, fail, need, succeed}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Command, Invocation, USAGE, parse_args}
+import crate::mcp::{Request, invocation_of, request_of, tool_reply}
+import crate::ports::{AppEnv, Exit, Input, Stderr, Stdout}
+import crate::vcs::{commit, log, status, undo, worktree_new, worktree_rm}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vvcs {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vvcs: {why}\n{USAGE}\n",
-    code = 2,
-  }
+-- One command, as text: what it did, or why it did not.
+pub perform : Invocation -> Effect String String AppEnv
+perform inv =
+  d = inv.dir
+  c = inv.command
+  | c is Command::Status                       = status d
+  | c is Command::Commit paths message check  = commit d paths message check
+  | c is Command::Log n                        = log d n
+  | c is Command::Undo n                       = undo d n
+  | c is Command::WorktreeNew branch base      = worktree_new d branch base
+  | c is Command::WorktreeRm branch force      = worktree_rm d branch force
+  | c is Command::Help                         = succeed "{USAGE}\n"
+  | c is Command::Version                      = succeed "vvcs {VERSION}\n"
+  | c is Command::Mcp                          = fail ("mcp is the server, not an operation".to_string ())
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,25 +41,77 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
--- Print, then set the status.
+-- The text and whether it is an error, never a failure.
+outcome : Effect String String AppEnv -> Effect (String, bool) Never AppEnv
+outcome eff = (eff.map (\t -> (t, false))).catch (\e -> succeed ((e, true)))
+
+ended : String -> String
+ended text =
+  | text.ends_with '\n' = text
+  | _                   = "{text}\n"
+
+finished : (String, bool) -> Effect () Never AppEnv
+finished r =
+  (text, error) = r
+  | error = (warn (ended "vvcs: {text}")).flat_map (\_ -> exit_with 1)
+  | _     = (say text).flat_map (\_ -> exit_with 0)
+
+-- One MCP line: answered now, or the tool run and its text answered.
+pub respond : String -> Effect () Never AppEnv
+respond line =
+  r = request_of (&line)
+  | r is Request::Quiet             = succeed (())
+  | r is Request::Answer text       = say "{text}\n"
+  | r is Request::Tool id name args = called id name args
+
+called : serde_json::Value -> String -> serde_json::Value -> Effect () Never AppEnv
+called id name args =
+  asked = invocation_of (&name) (&args)
+  | asked is Err why = say "{tool_reply id why true}\n"
+  | asked is Ok inv  = (outcome (perform inv)).flat_map (move \t -> say "{tool_reply id t.0 t.1}\n")
+
+-- One step of the server: a line read and answered; false at the end of stdin.
+step : Effect bool Never AppEnv
+step =
+  i : Need Input = need ()
+  (i.flat_map (\x -> (x.inner.line ()).any_env ())).flat_map (\line -> handled line)
+
+handled : Option String -> Effect bool Never AppEnv
+handled line =
+  | line is Some l = (respond l).map (\_ -> true)
+  | _              = succeed false
+
+-- The MCP server: `step` while stdin is open.
+pub serve : Effect () Never AppEnv
+serve = (Effect::repeat (\-> step ()) ((Schedule::forever ()).while_input (\more -> *more))).flat_map (\_ -> exit_with 0)
+
+-- The command line: the operation's text on stdout and 0, or the reason on
+-- stderr and 1; a bad command line is 2, with the usage.
 pub program : Vec String -> Effect () Never AppEnv
 program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+  parsed = parse_args (&args)
+  | parsed is Err why = (warn "vvcs: {why}\n{USAGE}\n").flat_map (\_ -> exit_with 2)
+  | parsed is Ok inv  = run_one inv
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+run_one : Invocation -> Effect () Never AppEnv
+run_one inv =
+  | inv.command == Command::Mcp = serve ()
+  | _                           = (outcome (perform inv)).flat_map finished
+
+-- In-memory capabilities: printers, an exit status and stdin lines that record
+-- or replay, a file system in a map, and programs that answer from a script.
+
+@cfg test
+import std::collections::{HashMap, VecDeque}
 
 @cfg test
 import std::sync::{Arc, Mutex, PoisonError}
 
 @cfg test
-import id_effect::{Layer, run_test, sync}
+import id_effect::{Layer, run_test, suspend, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import crate::ports::{Call, Exiting, FileSystem, Files, Printer, Proc, Ran, Reading, Running, env, settle}
 
 @cfg test
 data Recorder
@@ -105,20 +142,150 @@ store cell code =
   *held := Some code
   ()
 
--- What a run printed and the status it set.
-@derive Debug Clone PartialEq Eq
+-- Programs: the first rule whose text is in "program args..." answers; else exit 0, no output.
 @cfg test
-data Ran
-  out  String
-  err  String
-  code (Option u8)
+data Script
+  rules (Vec (String, Ran))
+  calls (Arc (Mutex (Vec Call)))
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
+answered : &[(String, Ran)] -> &Call -> Ran
+answered rules call =
+  joined = call.args.join " "
+  line = "{call.program} {joined}"
+  found = (rules.iter ()).find (\r -> line.contains (&r.0))
+  found.map_or (Ran::default ()) (\r -> r.1.clone ())
+
+@cfg test
+instance Running Script
+  run : &Self -> Call -> Effect Ran Never
+  run it call =
+    r = answered (&it.rules) (&call)
+    calls = Arc::clone $ &it.calls
+    sync $ move \-> logged (&calls) call r
+
+@cfg test
+logged : &Mutex (Vec Call) -> Call -> Ran -> Ran
+logged calls call r =
+  (calls.lock ().unwrap_or_else PoisonError::into_inner).push call
+  r
+
+@cfg test
+data Memory
+  files (Arc (Mutex (HashMap String String)))
+
+@cfg test
+instance FileSystem Memory
+  copy : &Self -> String -> String -> Effect () String
+  copy it from to =
+    m = Arc::clone $ &it.files
+    suspend $ move \-> settle (copied (&m) from to)
+  write : &Self -> String -> String -> Effect () String
+  write it path text =
+    m = Arc::clone $ &it.files
+    suspend $ move \-> settle (put (&m) path text false)
+  append : &Self -> String -> String -> Effect () String
+  append it path text =
+    m = Arc::clone $ &it.files
+    suspend $ move \-> settle (put (&m) path text true)
+  remove : &Self -> String -> Effect () Never
+  remove it path =
+    m = Arc::clone $ &it.files
+    sync $ move \-> dropped (&m) path
+  exists : &Self -> String -> Effect bool Never
+  exists it path =
+    m = Arc::clone $ &it.files
+    sync $ move \-> (m.lock ().unwrap_or_else PoisonError::into_inner).contains_key (&path)
+
+@cfg test
+copied : &Mutex (HashMap String String) -> String -> String -> Result () String
+copied m from to =
+  mut held = m.lock ().unwrap_or_else PoisonError::into_inner
+  text = (((held.get (&from)).cloned ()).ok_or ("no {from}"))?
+  held.insert to text
+  Ok (())
+
+@cfg test
+put : &Mutex (HashMap String String) -> String -> String -> bool -> Result () String
+put m path text more =
+  mut held = m.lock ().unwrap_or_else PoisonError::into_inner
+  before =
+    | more = (held.get (&path)).cloned ().unwrap_or_default ()
+    | _    = String::new ()
+  held.insert path "{before}{text}"
+  Ok (())
+
+@cfg test
+dropped : &Mutex (HashMap String String) -> String -> ()
+dropped m path =
+  (m.lock ().unwrap_or_else PoisonError::into_inner).remove (&path)
+  ()
+
+@cfg test
+data Lines
+  queue (Arc (Mutex (VecDeque String)))
+
+@cfg test
+instance Reading Lines
+  line : &Self -> Effect (Option String) Never
+  line it =
+    q = Arc::clone $ &it.queue
+    sync $ move \-> (q.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+
+-- A world: the script, the files there are, the stdin lines.
+@cfg test
+data World
+  rules (Vec (String, Ran))
+  files (Vec (String, String))
+  input (Vec String)
+
+-- What a run printed, the status it set, the programs it ran, the files after.
+@cfg test
+data Seen
+  out   String
+  err   String
+  code  (Option u8)
+  calls (Vec Call)
+  files (HashMap String String)
+
+@cfg test
+ok_ran : &str -> Ran
+ok_ran out = Ran {
+  code = 0,
+  out = out.to_string (),
+  err = String::new (),
+}
+
+@cfg test
+bad_ran : i32 -> &str -> Ran
+bad_ran code err = Ran {
+  code,
+  out = String::new (),
+  err = err.to_string (),
+}
+
+@cfg test
+rule : &str -> Ran -> (String, Ran)
+rule needle r = (needle.to_string (), r)
+
+-- What the in-memory capabilities hold, read after a run.
+@cfg test
+data Held
+  out   (Arc (Mutex String))
+  err   (Arc (Mutex String))
+  code  (Arc (Mutex (Option u8)))
+  calls (Arc (Mutex (Vec Call)))
+  files (Arc (Mutex (HashMap String String)))
+
+@cfg test
+caps_of : World -> (AppEnv, Held)
+caps_of w =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
+  calls = Arc::new $ Mutex::new $ Vec::new ()
+  files = Arc::new $ Mutex::new ((w.files.into_iter ()).collect () : HashMap String String)
+  queue = Arc::new $ Mutex::new ((w.input.into_iter ()).collect () : VecDeque String)
   printed = Stdout {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &out,
@@ -129,24 +296,107 @@ ran args =
       text = Arc::clone $ &err,
     }),
   }
-  status = Exit {
+  status_cap = Exit {
     inner = Arc::new (StatusRecorder {
       code = Arc::clone $ &code,
     }),
   }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
-  Ran {
+  proc_cap = Proc {
+    inner = Arc::new (Script {
+      rules = w.rules,
+      calls = Arc::clone $ &calls,
+    }),
+  }
+  files_cap = Files {
+    inner = Arc::new (Memory {
+      files = Arc::clone $ &files,
+    }),
+  }
+  input_cap = Input {
+    inner = Arc::new (Lines {
+      queue,
+    }),
+  }
+  held = Held {
+    out,
+    err,
+    code,
+    calls,
+    files,
+  }
+  (env printed warned status_cap proc_cap files_cap input_cap, held)
+
+@cfg test
+ran_in : World -> &[&str] -> Seen
+ran_in w args =
+  (caps, held) = caps_of w
+  Held { out, err, code, calls, files } = held
+  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer (Layer::succeed caps)
+  Seen {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+    calls = (calls.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    files = (files.lock ().unwrap_or_else PoisonError::into_inner).clone (),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+@cfg test
+world : Vec (String, Ran) -> World
+world rules = World {
+  rules,
+  files = Vec::new (),
+  input = Vec::new (),
+}
+
+@cfg test
+ran : &[&str] -> Seen
+ran args = ran_in (world (Vec::new ())) args
+
+-- A checkout at /r: rev-parse answers, the index exists.
+@cfg test
+repo : Vec (String, Ran) -> World
+repo extra =
+  mut rules = extra
+  rules.push (rule "--show-toplevel" (ok_ran "/r\n/r/.git\n/r/.git\n"))
+  rules.push (rule "symbolic-ref -q HEAD" (ok_ran "refs/heads/main\n"))
+  rules.push (rule "--verify HEAD" (ok_ran "abc\n"))
+  rules.push (rule "write-tree" (ok_ran "tree1\n"))
+  rules.push (rule "commit-tree" (ok_ran "snap1\n"))
+  rules.push (rule "rev-parse --short HEAD" (ok_ran "def\n"))
+  rules.push (rule "diff-tree" (ok_ran "a\n"))
+  rules.push (rule "config" (bad_ran 1 ""))
+  World {
+    rules,
+    files = [("/r/.git/index".to_string (), "idx".to_string ())].to_vec (),
+    input = Vec::new (),
+  }
+
+-- The calls, the `-c core.hooksPath=/dev/null` left out.
+@cfg test
+ran_git : &Seen -> Vec String
+ran_git r = ((r.calls.iter ()).map (\c -> shown_call c)).collect ()
+
+@cfg test
+shown_call : &Call -> String
+shown_call c =
+  skip = (c.args.len ()).min 2
+  rest = (c.args[skip..c.args.len ()]).join " "
+  | c.program == "git" = "git {rest}"
+  | _                  =
+    all = c.args.join " "
+    "{c.program} {all}"
+
+@cfg test
+has : &Seen -> &str -> bool
+has r line = (ran_git r).iter ().any (\c -> c == line)
+
+@cfg test
+starts : &Seen -> &str -> bool
+starts r line = (ran_git r).iter ().any (\c -> c.starts_with line)
+
+@cfg test
+at : &Seen -> &str -> usize
+at r line = ((ran_git r).iter ().position (\c -> c.starts_with line)).unwrap_or 999
 
 test "help and version print and exit 0"
   help = ran (&["--help"])
@@ -160,3 +410,153 @@ test "a bad command line exits 2 with the usage on stderr"
   assert_eq! \-> r.out \-> ""
   assert! \-> r.err.starts_with "vvcs: no option named --loud\nusage:" \-> "{r.err}"
   assert_eq! \-> r.code \-> Some 2
+
+test "status renders git's porcelain, with no hooks"
+  r = ran_in (world ([rule "status --porcelain=v2" (ok_ran "# branch.oid 0123456789\0# branch.head main\0? x\0")].to_vec ())) (&["status"])
+  assert_eq! \-> r.out \-> "branch main at 0123456, no upstream\nuntracked 1: x\n"
+  assert_eq! \-> r.code \-> Some 0
+  assert_eq! \-> r.calls[0].args[0..2].to_vec () \-> ["-c".to_string (), "core.hooksPath=/dev/null".to_string ()].to_vec ()
+
+test "a git failure is said on stderr with exit 1"
+  r = ran_in (world ([rule "status" (bad_ran 128 "fatal: not a git repository")].to_vec ())) (&["status"])
+  assert_eq! \-> r.err \-> "vvcs: git status failed (exit 128): fatal: not a git repository\n"
+  assert_eq! \-> r.code \-> Some 1
+  said = Ran {
+    code = 1,
+    out = "only stdout".to_string (),
+    err = String::new (),
+  }
+  quiet = ran_in (world ([rule "status" said].to_vec ())) (&["status"])
+  assert! \-> quiet.err.contains "only stdout" \-> "{quiet.err}"
+
+test "commit: snapshot, then commit --only --no-verify of the paths, the temporary index removed"
+  r = ran_in (repo (Vec::new ())) (&["commit", "-m", "fix: x", "a"])
+  assert_eq! \-> r.code \-> Some 0
+  assert_eq! \-> r.out \-> "committed def fix: x (1 files); the state before is op 1\n"
+  assert! \-> has (&r) "git commit --only --no-verify -q -m fix: x -- a" \-> "{r.calls:?}"
+  assert! \-> starts (&r) "git update-ref refs/vvcs/ops/1 snap1" \-> "{r.calls:?}"
+  scratch = ((r.calls.iter ()).filter (\c -> !c.env.is_empty () && c.env[0].0 == "GIT_INDEX_FILE")).count ()
+  assert_eq! \-> scratch \-> 2
+  assert_eq! \-> r.files.len () \-> 1
+
+test "commit: an untracked path is added first"
+  r = ran_in (repo ([rule "ls-files" (ok_ran "new.txt\0")].to_vec ())) (&["commit", "-m", "m", "new.txt", "--no-check"])
+  assert! \-> has (&r) "git add -- new.txt" \-> "{r.calls:?}"
+
+test "commit: a failing linter stops the commit"
+  mut w = repo ([rule "config --get-regexp" (ok_ran "vvcs.lint taplo check\n"), rule "taplo check" (bad_ran 1 "bad toml")].to_vec ())
+  w.files.push (("./a".to_string (), "x".to_string ()))
+  stopped = ran_in w (&["commit", "-m", "m", "a"])
+  assert_eq! \-> stopped.code \-> Some 1
+  assert! \-> stopped.err.contains "vvcs.lint `taplo check` failed (exit 1); nothing committed:\nbad toml" \-> "{stopped.err}"
+  assert! \-> !(starts (&stopped) "git commit --only") \-> "{stopped.calls:?}"
+  said = Ran {
+    code = 2,
+    out = "said on stdout".to_string (),
+    err = String::new (),
+  }
+  mut v = repo ([rule "config --get-regexp" (ok_ran "vvcs.format fmt\n"), rule "fmt a" said].to_vec ())
+  v.files.push (("./a".to_string (), "x".to_string ()))
+  quiet = ran_in v (&["commit", "-m", "m", "a"])
+  assert! \-> quiet.err.contains "said on stdout" \-> "{quiet.err}"
+
+test "commit: formatters get the paths that exist"
+  mut w = repo ([rule "config --get-regexp" (ok_ran "vvcs.format fmt -q\n")].to_vec ())
+  w.files.push (("./a".to_string (), "x".to_string ()))
+  r = ran_in w (&["commit", "-m", "m", "a", "gone"])
+  assert_eq! \-> r.code \-> Some 0
+  assert! \-> has (&r) "fmt -q a" \-> "{r.calls:?}"
+
+test "the operation number is taken again when another vvcs took it"
+  listing = "refs/vvcs/ops/4\0c\0d\0vvcs: x\n\nworktree: /r\n\u{1}"
+  r = ran_in (repo ([rule "for-each-ref" (ok_ran listing), rule "update-ref refs/vvcs/ops/5" (bad_ran 1 "exists")].to_vec ())) (&["commit", "-m", "m", "a"])
+  assert_eq! \-> r.code \-> Some 1
+  tries = ((ran_git (&r)).iter ().filter (\c -> c.starts_with "git update-ref")).count ()
+  assert_eq! \-> tries \-> 9
+
+test "undo: nothing to undo, an unknown op, another checkout's op"
+  none = ran_in (repo (Vec::new ())) (&["undo"])
+  assert_eq! \-> none.err \-> "vvcs: no operations to undo in this checkout\n"
+  listing = "refs/vvcs/ops/2\0c2\0d\0vvcs: x\n\nworktree: /elsewhere\n\u{1}"
+  unknown = ran_in (repo ([rule "for-each-ref" (ok_ran listing)].to_vec ())) (&["undo", "9"])
+  assert_eq! \-> unknown.err \-> "vvcs: no operation 9\n"
+  there = ran_in (repo ([rule "for-each-ref" (ok_ran listing)].to_vec ())) (&["undo", "2"])
+  assert_eq! \-> there.err \-> "vvcs: operation 2 was taken in /elsewhere; run undo there\n"
+
+test "undo: HEAD, work tree, index, in that order"
+  listing = "refs/vvcs/ops/1\0c1\0d\0vvcs: commit: m\n\nworktree: /r\nbranch: refs/heads/main\nhead: abc\n\u{1}"
+  r = ran_in (repo ([rule "for-each-ref" (ok_ran listing)].to_vec ())) (&["undo"])
+  assert_eq! \-> r.code \-> Some 0
+  assert_eq! \-> r.out \-> "restored the state before op 1 (commit: m): HEAD, index, work tree; this undo is op 2\n"
+  assert! \-> at (&r) "git symbolic-ref HEAD refs/heads/main" < at (&r) "git update-ref refs/heads/main abc"
+  assert! \-> at (&r) "git update-ref refs/heads/main abc" < at (&r) "git read-tree --reset -u c1"
+  assert! \-> at (&r) "git read-tree --reset -u c1" < at (&r) "git read-tree c1^2"
+  detached = "refs/vvcs/ops/1\0c1\0d\0vvcs: x\n\nworktree: /r\nbranch: \nhead: abc\n\u{1}"
+  d = ran_in (repo ([rule "for-each-ref" (ok_ran detached)].to_vec ())) (&["undo", "1"])
+  assert! \-> has (&d) "git update-ref --no-deref HEAD abc" \-> "{d.calls:?}"
+  unborn = "refs/vvcs/ops/1\0c1\0d\0vvcs: x\n\nworktree: /r\nbranch: refs/heads/main\nhead: \n\u{1}"
+  u = ran_in (repo ([rule "for-each-ref" (ok_ran unborn)].to_vec ())) (&["undo", "1"])
+  assert! \-> has (&u) "git update-ref -d refs/heads/main" \-> "{u.calls:?}"
+
+test "a failing scratch index still removes its file"
+  r = ran_in (repo ([rule "add -A" (bad_ran 1 "boom")].to_vec ())) (&["commit", "-m", "m", "a"])
+  assert_eq! \-> r.code \-> Some 1
+  assert_eq! \-> r.files.len () \-> 1
+
+test "log lists this checkout's operations"
+  listing = "refs/vvcs/ops/1\0c1\0d\0vvcs: commit: m\n\nworktree: /r\nbranch: refs/heads/main\nhead: abc\n\u{1}"
+  r = ran_in (repo ([rule "for-each-ref" (ok_ran listing)].to_vec ())) (&["log"])
+  assert_eq! \-> r.out \-> "1  d  commit: m  [before: main abc]\n"
+
+test "worktree new: .tmp excluded, the cargo config written once, a new branch from BASE"
+  r = ran_in (repo ([rule "check-ignore" (bad_ran 1 ""), rule "show-ref" (bad_ran 1 "")].to_vec ())) (&["worktree", "new", "feat/x", "main"])
+  assert_eq! \-> r.code \-> Some 0
+  assert! \-> r.out.starts_with "worktree /r/.tmp/wt/feat-x: new branch feat/x from main; cargo target /r/.tmp/cargo-target" \-> "{r.out}"
+  assert_eq! \-> r.files.get "/r/.git/info/exclude" \-> Some (&"/.tmp/\n".to_string ())
+  assert! \-> r.files.contains_key "/r/.tmp/wt/.cargo/config.toml"
+  assert! \-> has (&r) "git worktree add -q -b feat/x /r/.tmp/wt/feat-x main" \-> "{r.calls:?}"
+  again = ran_in (repo (Vec::new ())) (&["worktree", "new", "b", "x"])
+  assert! \-> again.out.contains "existing branch b; BASE ignored" \-> "{again.out}"
+  assert! \-> !(again.files.contains_key "/r/.git/info/exclude")
+  plain = ran_in (repo (Vec::new ())) (&["worktree", "new", "b"])
+  assert! \-> plain.out.contains ": existing branch b;" \-> "{plain.out}"
+  fresh = ran_in (repo ([rule "show-ref" (bad_ran 1 "")].to_vec ())) (&["worktree", "new", "b"])
+  assert! \-> fresh.out.contains "new branch b from HEAD" \-> "{fresh.out}"
+  bare = ran_in (world ([rule "--show-toplevel" (ok_ran "/r\n/srv/x.git\n/srv/x.git\n")].to_vec ())) (&["worktree", "new", "b"])
+  assert! \-> bare.err.contains "has no main checkout" \-> "{bare.err}"
+  odd = ran_in (world ([rule "--show-toplevel" (ok_ran "/r\n")].to_vec ())) (&["worktree", "new", "b"])
+  assert! \-> odd.err.contains "not a work tree" \-> "{odd.err}"
+
+test "worktree rm: missing, plain, forced"
+  missing = ran_in (repo (Vec::new ())) (&["worktree", "rm", "b"])
+  assert_eq! \-> missing.err \-> "vvcs: no worktree at /r/.tmp/wt/b\n"
+  mut w = repo (Vec::new ())
+  w.files.push (("/r/.tmp/wt/b".to_string (), String::new ()))
+  forced = ran_in w (&["worktree", "rm", "b", "--force"])
+  assert_eq! \-> forced.code \-> Some 0
+  assert! \-> has (&forced) "git worktree remove --force /r/.tmp/wt/b" \-> "{forced.calls:?}"
+  assert! \-> forced.out.starts_with "removed /r/.tmp/wt/b; branch b kept" \-> "{forced.out}"
+
+@cfg test
+mcp_lines : Vec String
+mcp_lines = (["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}", "", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"status\"}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"nope\"}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"undo\"}}}}"].map (\s -> s.to_string ())).to_vec ()
+
+test "the MCP server: answers, tools, errors, the end of stdin"
+  mut w = repo ([rule "status --porcelain=v2" (ok_ran "# branch.oid (initial)\0# branch.head main\0")].to_vec ())
+  w.input := mcp_lines ()
+  r = ran_in w (&["mcp"])
+  ls = (r.out.lines ()).collect () : Vec (&str)
+  assert_eq! \-> ls.len () \-> 4
+  assert! \-> ls[1].contains "branch main no commits yet" \-> "{ls[1]}"
+  assert! \-> ls[2].contains "no tool named nope" && ls[2].contains "isError\":true" \-> "{ls[2]}"
+  assert! \-> ls[3].contains "no operations to undo" && ls[3].contains "isError\":true" \-> "{ls[3]}"
+  assert_eq! \-> r.code \-> Some 0
+
+test "mcp is not an operation"
+  i = Invocation {
+    dir = ".".to_string (),
+    command = Command::Mcp,
+  }
+  (caps, _held) = caps_of (world (Vec::new ()))
+  e = id_effect::testing::expect_exit_failure $ run_test $ (perform i).provide_layer (Layer::succeed caps)
+  assert_eq! \-> e \-> "mcp is the server, not an operation"

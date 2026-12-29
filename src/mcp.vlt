@@ -1,0 +1,216 @@
+-- The MCP wire over stdio: JSON-RPC 2.0, one message per line (pure). One
+-- incoming line to a Request: an answer ready now, a tool to run, or nothing
+-- (notifications). The tools are the commands; their text is the CLI's.
+
+import serde_json::{Map, Value}
+
+import crate::cli::{Command, Invocation, LOG_DEFAULT, branch_ok}
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+pub const MAX_MESSAGE_BYTES : usize = 4194304
+
+pub const INSTRUCTIONS : &str = "vvcs is version control for many agents in one checkout. commit takes exact paths and commits only those, without git hooks (nothing stashes anyone's work), after the repo's vvcs.format/vvcs.lint commands on those paths; other staged and unstaged changes stay exactly as they were. Every mutating call first snapshots HEAD, index and work tree as an operation; log lists them, undo restores one byte for byte. worktree_new/worktree_rm manage worktrees under .tmp/wt with a shared cargo target. Use these instead of git add/commit/stash/reset in a shared checkout."
+
+@derive Debug Clone PartialEq
+pub data Request
+  = Quiet
+  | Answer String
+  | Tool Value String Value
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+pub object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+pub reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+pub failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+-- A tool's text as an MCP result.
+pub tool_reply : Value -> String -> bool -> String
+tool_reply id text error =
+  content = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from text].to_vec ()
+  reply id $ object_of $ [pair "content" (Value::Array $ [content].to_vec ()), pair "isError" $ Value::Bool error].to_vec ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vvcs"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+prop : &str -> Value -> &str -> (String, Value)
+prop name kind text = pair name $ object_of $ [pair "type" kind, pair "description" $ Value::from text].to_vec ()
+
+dir_prop : (String, Value)
+dir_prop = prop "dir" (Value::from "string") "the checkout to work in (default: the server's working directory)"
+
+tool : &str -> &str -> Vec (String, Value) -> Vec (&str) -> bool -> Value
+tool name text props required read_only =
+  mut all = props
+  all.push (dir_prop ())
+  schema = object_of $ [pair "type" (Value::from "object"), pair "properties" (object_of all), pair "required" (Value::Array ((required.iter ().map (\r -> Value::from (*r))).collect ())), pair "additionalProperties" $ Value::Bool false].to_vec ()
+  notes = object_of $ [pair "readOnlyHint" (Value::Bool read_only), pair "destructiveHint" (Value::Bool false), pair "openWorldHint" $ Value::Bool false].to_vec ()
+  object_of $ [pair "name" (Value::from name), pair "description" (Value::from text), pair "inputSchema" schema, pair "annotations" notes].to_vec ()
+
+paths_prop : (String, Value)
+paths_prop = pair "paths" $ object_of $ [pair "type" (Value::from "array"), pair "items" (object_of $ [pair "type" (Value::from "string")].to_vec ()), pair "description" $ Value::from "the paths to commit, nothing else"].to_vec ()
+
+-- The six tools.
+pub definitions : Vec Value
+definitions = [
+  tool "status" "Branch, ahead/behind, and staged/unstaged/untracked paths, in a few lines." (Vec::new ()) (Vec::new ()) true,
+  tool "commit" "Commit exactly these paths as they are in the work tree, nothing else. No git hooks run; other staged and unstaged changes stay as they were. Runs the repo's vvcs.format/vvcs.lint commands on the paths first (check: false skips them). Snapshots first (see undo)." ([paths_prop (), prop "message" (Value::from "string") "the commit message", prop "check" (Value::from "boolean") "run vvcs.format/vvcs.lint first (default true)"].to_vec ()) (["paths", "message"].to_vec ()) false,
+  tool "log" "This checkout's operations, newest first: number, time, what, and HEAD before it." ([prop "limit" (Value::from "integer") "most operations shown (default 20)"].to_vec ()) (Vec::new ()) true,
+  tool "undo" "Restore HEAD, index and work tree (untracked files too; ignored files untouched) to the snapshot taken before operation op (default: the last). The current state is snapshotted first, so an undo can be undone." ([prop "op" (Value::from "integer") "the operation number from log"].to_vec ()) (Vec::new ()) false,
+  tool "worktree_new" "A git worktree for branch under .tmp/wt/ (new branch from base, default HEAD, or the existing branch), sharing one cargo target." ([prop "branch" (Value::from "string") "the branch", prop "base" (Value::from "string") "what a new branch starts from (default HEAD)"].to_vec ()) (["branch"].to_vec ()) false,
+  tool "worktree_rm" "Remove branch's worktree under .tmp/wt/ (the branch is kept). Its state is snapshotted first." ([prop "branch" (Value::from "string") "the branch", prop "force" (Value::from "boolean") "remove even with changes (default false)"].to_vec ()) (["branch"].to_vec ()) false
+].to_vec ()
+
+str_arg : &Value -> &str -> Option String
+str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+bool_arg : &Value -> &str -> bool -> bool
+bool_arg args key otherwise = ((args.get key).and_then (\v -> v.as_bool ())).unwrap_or otherwise
+
+paths_arg : &Value -> Result (Vec String) String
+paths_arg args =
+  list = ((args.get "paths").and_then (\v -> v.as_array ())).ok_or ("commit needs paths, an array of strings".to_string ())
+  items = list?
+  ps = ((items.iter ()).filter_map (\v -> v.as_str ().map (\s -> s.to_string ()))).collect () : Vec String
+  | ps.is_empty () || ps.len () != items.len () = Err ("commit needs paths, a non-empty array of strings".to_string ())
+  | _                                           = Ok ps
+
+branch_arg : &Value -> Result String String
+branch_arg args =
+  b = (str_arg args "branch").unwrap_or_default ()
+  | branch_ok (&b) = Ok b
+  | _              = Err "not a branch vvcs puts in a path: {b}"
+
+-- A tool call's arguments to the command it means.
+pub command_of : &str -> &Value -> Result Command String
+command_of name args =
+  | name == "status"       = Ok Command::Status
+  | name == "commit"       =
+    paths = (paths_arg args)?
+    message = (str_arg args "message").unwrap_or_default ()
+    | message.trim ().is_empty () = Err ("commit needs a non-empty message".to_string ())
+    | _                           = Ok $ Command::Commit paths message (bool_arg args "check" true)
+  | name == "log"          = Ok $ Command::Log (((args.get "limit").and_then (\v -> v.as_u64 ())).map_or LOG_DEFAULT (\n -> n.try_into ().unwrap_or LOG_DEFAULT))
+  | name == "undo"         = Ok $ Command::Undo ((args.get "op").and_then (\v -> v.as_u64 ()))
+  | name == "worktree_new" =
+    b = (branch_arg args)?
+    Ok $ Command::WorktreeNew b (str_arg args "base")
+  | name == "worktree_rm"  =
+    b = (branch_arg args)?
+    Ok $ Command::WorktreeRm b (bool_arg args "force" false)
+  | _                      = Err "no tool named {name}"
+
+pub invocation_of : &str -> &Value -> Result Invocation String
+invocation_of name args =
+  command = (command_of name args)?
+  Ok $ Invocation {
+    dir = (str_arg args "dir").unwrap_or (".".to_string ()),
+    command,
+  }
+
+answer : Value -> &str -> &Value -> Request
+answer id method params =
+  | method == "initialize" = Request::Answer $ reply id $ initialized params
+  | method == "ping"       = Request::Answer $ reply id $ Value::Object $ Map::new ()
+  | method == "tools/list" = Request::Answer $ reply id $ object_of $ [pair "tools" (Value::Array $ definitions ())].to_vec ()
+  | method == "tools/call" =
+    name = ((params.get "name").and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+    empty = Value::Object $ Map::new ()
+    args = ((params.get "arguments").unwrap_or (&empty)).clone ()
+    | name is Some n = Request::Tool id n args
+    | _              = Request::Answer $ failure id (-32602) $ "tools/call needs a name".to_string ()
+  | _                      = Request::Answer $ failure id (-32601) "method not found: {method}"
+
+-- One incoming line.
+pub request_of : &str -> Request
+request_of line =
+  text = line.trim ()
+  | text.is_empty ()                = Request::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Request::Answer $ failure Value::Null (-32600) $ "message too large".to_string ()
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Request::Answer $ failure Value::Null (-32700) "parse error: {e}"
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | msg.get "id" is None    = Request::Quiet
+      | method.is_empty ()      = Request::Quiet
+      | msg.get "id" is Some id = answer (id.clone ()) (&method) params
+      | _                       = Request::Quiet
+
+@cfg test
+parsed : &Request -> Value
+parsed r =
+  | r is Request::Answer text = (serde_json::from_str text).expect "json"
+  | _                         = Value::Null
+
+test "initialize, ping, tools/list; notifications and blanks are quiet"
+  v = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}")
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vvcs"
+  pong = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}")
+  assert! \-> pong["result"].is_object ()
+  list = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}}")
+  tools = (list["result"]["tools"].as_array ().expect "tools").clone ()
+  assert_eq! \-> tools.len () \-> 6
+  assert! \-> tools.iter ().all (\t -> t["inputSchema"]["properties"]["dir"].is_object ())
+  assert_eq! \-> request_of "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Request::Quiet
+  assert_eq! \-> request_of "{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{}}}}" \-> Request::Quiet
+  assert_eq! \-> request_of "  " \-> Request::Quiet
+
+test "bad input: parse error, unknown method, call without a name, too large"
+  assert_eq! \-> (parsed (&request_of "{{nope"))["error"]["code"] \-> -32700
+  assert_eq! \-> (parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}"))["error"]["code"] \-> -32601
+  assert_eq! \-> (parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}"))["error"]["code"] \-> -32602
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  assert_eq! \-> (parsed (&request_of (&big)))["error"]["code"] \-> -32600
+
+test "a tools/call is a Tool request"
+  r = request_of "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"status\"}}}}"
+  | r is Request::Tool id name args =
+    assert_eq! \-> id \-> 6
+    assert_eq! \-> name \-> "status"
+    assert! \-> args.is_object ()
+  | _                               = panic! \-> "not a tool call"
+
+@cfg test
+args_of : &str -> Value
+args_of text = (serde_json::from_str text).expect "json"
+
+test "tool arguments to commands"
+  assert_eq! \-> command_of "status" (&Value::Null) \-> Ok Command::Status
+  c = command_of "commit" (&args_of "{{\"paths\":[\"a\"],\"message\":\"m\",\"check\":false}}")
+  assert_eq! \-> c \-> Ok (Command::Commit (["a".to_string ()].to_vec ()) ("m".to_string ()) false)
+  assert! \-> (command_of "commit" (&args_of "{{\"paths\":[],\"message\":\"m\"}}")).is_err ()
+  assert! \-> (command_of "commit" (&args_of "{{\"paths\":[1],\"message\":\"m\"}}")).is_err ()
+  assert! \-> (command_of "commit" (&args_of "{{\"message\":\"m\"}}")).is_err ()
+  assert! \-> (command_of "commit" (&args_of "{{\"paths\":[\"a\"]}}")).is_err ()
+  assert_eq! \-> command_of "log" (&args_of "{{\"limit\":3}}") \-> Ok (Command::Log 3)
+  assert_eq! \-> command_of "log" (&args_of "{{}}") \-> Ok (Command::Log LOG_DEFAULT)
+  assert_eq! \-> command_of "undo" (&args_of "{{\"op\":4}}") \-> Ok (Command::Undo (Some 4))
+  assert_eq! \-> command_of "worktree_new" (&args_of "{{\"branch\":\"b\",\"base\":\"main\"}}") \-> Ok (Command::WorktreeNew ("b".to_string ()) (Some ("main".to_string ())))
+  assert_eq! \-> command_of "worktree_rm" (&args_of "{{\"branch\":\"b\",\"force\":true}}") \-> Ok (Command::WorktreeRm ("b".to_string ()) true)
+  assert! \-> (command_of "worktree_rm" (&args_of "{{\"branch\":\"..\"}}")).is_err ()
+  assert_eq! \-> command_of "push" (&Value::Null) \-> Err ("no tool named push".to_string ())
+  i = (invocation_of "status" (&args_of "{{\"dir\":\"/r\"}}")).expect "ok"
+  assert_eq! \-> i.dir \-> "/r"
+  assert! \-> (invocation_of "push" (&Value::Null)).is_err ()
+
+test "a tool's text as a result"
+  v = (serde_json::from_str (&tool_reply (Value::from 7) ("hi".to_string ()) true)).expect "json" : Value
+  assert_eq! \-> v["result"]["content"][0]["text"] \-> "hi"
+  assert_eq! \-> v["result"]["isError"] \-> true

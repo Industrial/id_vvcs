@@ -1,0 +1,386 @@
+-- The operations, over the capabilities: git (and the repo's formatters) run
+-- through `Proc`, the few files vvcs writes itself through `Files`. Every
+-- decision is in the pure modules; this file only sequences the calls.
+--
+-- Every git call runs with `core.hooksPath=/dev/null`: no hook of the
+-- repository runs under vvcs, so nothing stashes or cleans the work tree.
+
+import id_effect::{Effect, Need, Schedule, effect, fail, need, succeed}
+
+import crate::layout::{Check, EXCLUDE, Located, cargo_config, cargo_config_path, cargo_target, checks_of, identity, index_env, located_of, nul_split, root_of, slot_path, subject_of, tail_of, temp_index, words}
+import crate::oplog::{Entry, LISTING, OPS, Snap, commit_tree_args, entries_of, find, latest, message_of, next_op, render_log}
+import crate::ports::{AppEnv, Call, Files, Proc, Ran}
+import crate::status::{parse_status, render_status}
+
+-- How often numbering an operation is tried again when another vvcs took the number.
+pub const CLAIMS : u64 = 8
+
+-- The capabilities, as effects with a String error.
+
+pub run : Call -> Effect Ran String AppEnv
+run call =
+  p : Need Proc = need ()
+  p.flat_map (move \x -> ((x.inner.run call).widen ()).any_env ())
+
+copy_file : String -> String -> Effect () String AppEnv
+copy_file from to =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.copy from to).any_env ())
+
+write_file : String -> String -> Effect () String AppEnv
+write_file path text =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.write path text).any_env ())
+
+append_file : String -> String -> Effect () String AppEnv
+append_file path text =
+  f : Need Files = need ()
+  f.flat_map (move \x -> (x.inner.append path text).any_env ())
+
+remove_file : String -> Effect () String AppEnv
+remove_file path =
+  f : Need Files = need ()
+  f.flat_map (move \x -> ((x.inner.remove path).widen ()).any_env ())
+
+exists : String -> Effect bool String AppEnv
+exists path =
+  f : Need Files = need ()
+  f.flat_map (move \x -> ((x.inner.exists path).widen ()).any_env ())
+
+-- git, in `dir`, with no hooks.
+pub git_call : &str -> &[String] -> Vec (String, String) -> Call
+git_call dir args env =
+  mut all = words (&["-c", "core.hooksPath=/dev/null"])
+  all.extend_from_slice args
+  Call {
+    program = "git".to_string (),
+    args = all,
+    env,
+    dir = dir.to_string (),
+  }
+
+-- What a failed git call says.
+pub failed_text : &str -> &Ran -> String
+failed_text shown r =
+  said =
+    | r.err.trim ().is_empty () = tail_of (&r.out) 5
+    | _                         = tail_of (&r.err) 5
+  "git {shown} failed (exit {r.code}): {said}"
+
+checked : String -> Ran -> Effect String String AppEnv
+checked shown r =
+  | r.code == 0 = succeed r.out
+  | _           = fail $ failed_text (&shown) (&r)
+
+-- Any exit code.
+git_code : String -> Vec String -> Effect Ran String AppEnv
+git_code dir args = run $ git_call (&dir) (&args) (Vec::new ())
+
+git_env_out : String -> Vec String -> Vec (String, String) -> Effect String String AppEnv
+git_env_out dir args env =
+  shown = (args.first ()).cloned ().unwrap_or_default ()
+  (run (git_call (&dir) (&args) env)).flat_map (move \r -> checked shown r)
+
+-- stdout of a git call that must succeed.
+git_out : String -> Vec String -> Effect String String AppEnv
+git_out dir args = git_env_out dir args $ Vec::new ()
+
+-- Its first line, trimmed.
+git_line : String -> Vec String -> Effect String String AppEnv
+git_line dir args = (git_out dir args).map (\o -> o.trim ().to_string ())
+
+git_env_line : String -> Vec String -> Vec (String, String) -> Effect String String AppEnv
+git_env_line dir args env = (git_env_out dir args env).map (\o -> o.trim ().to_string ())
+
+-- A failure kept as a value, so what follows (removing a temporary file) still runs.
+attempt : Effect String String AppEnv -> Effect (Result String String) String AppEnv
+attempt eff = (eff.map (\t -> Ok t)).catch (\e -> succeed (Err e))
+
+settled : Result String String -> Effect String String AppEnv
+settled r =
+  | r is Ok t  = succeed t
+  | r is Err e = fail e
+
+pub located : String -> Effect Located String AppEnv
+located dir =
+  args = words (&["rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"])
+  (git_out dir args).flat_map (\o -> lifted (located_of (&o)))
+
+lifted : given <A: Send + 'static> Result A String -> Effect A String AppEnv
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
+
+-- A temporary index that matches the work tree: a copy of the index, then
+-- `add -A` (untracked files in, ignored ones out). The real index is untouched.
+scratch_index : String -> String -> String -> Effect String String AppEnv
+scratch_index dir git_dir tmp = effect!
+  let real = format!("{git_dir}/index");
+  let present = ~exists(real.clone());
+  if present {
+      ~copy_file(real, tmp.clone());
+  }
+  ~git_env_out(dir.clone(), words(&["add", "-A", "--", ":/"]), index_env(&tmp));
+  tmp
+
+-- The tree of the work tree, as `git add -A` would stage it.
+work_tree : String -> String -> Effect String String AppEnv
+work_tree dir git_dir =
+  tmp = temp_index (&git_dir) $ std::process::id ()
+  d = dir.clone ()
+  t = tmp.clone ()
+  made = (scratch_index dir git_dir (tmp.clone ())).flat_map (move \_ -> git_env_line d (words (&["write-tree"])) (index_env (&t)))
+  ((attempt made).flat_map (move \r -> (remove_file tmp).map (move \_ -> r))).flat_map settled
+
+-- The work tree made to match `rev`'s tree exactly: files it has are written,
+-- files it lacks are removed; ignored files are left alone.
+checked_out : String -> String -> String -> Effect String String AppEnv
+checked_out dir git_dir rev =
+  tmp = temp_index (&git_dir) $ std::process::id ()
+  d = dir.clone ()
+  t = tmp.clone ()
+  made = (scratch_index dir git_dir (tmp.clone ())).flat_map (move \_ -> git_env_out d (words (&["read-tree", "--reset", "-u", rev.as_str ()])) (index_env (&t)))
+  ((attempt made).flat_map (move \r -> (remove_file tmp).map (move \_ -> r))).flat_map settled
+
+listing_args : Vec String
+listing_args = ["for-each-ref".to_string (), "--format={LISTING}", OPS.to_string ()].to_vec ()
+
+entries : String -> Effect (Vec Entry) String AppEnv
+entries dir = (git_out dir (listing_args ())).map (\l -> entries_of (&l))
+
+-- The next free number, taken atomically: update-ref with an empty old value
+-- fails when another vvcs created that ref first, and then it is tried again.
+claim : String -> String -> Effect u64 String AppEnv
+claim dir commit = effect!
+  let all = ~entries(dir.clone());
+  let n = next_op(&all);
+  ~git_out(dir.clone(), vec!["update-ref".to_string(), format!("{OPS}{n}"), commit, String::new()]);
+  n
+
+recorded : String -> String -> Effect u64 String AppEnv
+recorded dir commit = Effect::retry (move \-> claim (dir.clone ()) (commit.clone ())) $ Schedule::recurs CLAIMS
+
+-- Before a mutating operation: HEAD, the index and the work tree, kept as
+-- `refs/vvcs/ops/<n>`. Nothing in the checkout changes. Answers n.
+pub snapshot : String -> String -> Effect u64 String AppEnv
+snapshot dir label = effect!
+  let at = ~located(dir.clone());
+  let branch = ~git_code(dir.clone(), words(&["symbolic-ref", "-q", "HEAD"]));
+  let head = ~git_code(dir.clone(), words(&["rev-parse", "-q", "--verify", "HEAD"]));
+  let index_tree = ~git_line(dir.clone(), words(&["write-tree"]));
+  let tree = ~work_tree(dir.clone(), at.git_dir.clone());
+  let snap = Snap { label, worktree: at.top.clone(), branch: branch.out.trim().to_string(), head: head.out.trim().to_string() };
+  let index_commit = ~git_env_line(dir.clone(), commit_tree_args(&index_tree, &snap.head, None, "vvcs: index"), identity());
+  let commit = ~git_env_line(dir.clone(), commit_tree_args(&tree, &snap.head, Some(index_commit), &message_of(&snap)), identity());
+  let n = ~recorded(dir.clone(), commit);
+  n
+
+-- `status`.
+pub status : String -> Effect String String AppEnv
+status dir = (git_out dir (words (&["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]))).map (\o -> render_status (&parse_status (&o)))
+
+-- `log N`.
+pub log : String -> usize -> Effect String String AppEnv
+log dir limit =
+  d = dir.clone ()
+  (located dir).flat_map (move \at -> (entries d).map (move \es -> render_log (&es) (&at.top) limit))
+
+-- HEAD back where the snapshot had it: the branch it was on, at the commit it was at.
+moved_head : String -> Snap -> Effect () String AppEnv
+moved_head dir s =
+  | s.branch.is_empty () = (git_out dir (["update-ref".to_string (), "--no-deref".to_string (), "HEAD".to_string (), s.head.clone ()].to_vec ())).map (\_ -> ())
+  | _                    =
+    d = dir.clone ()
+    (git_out dir (["symbolic-ref".to_string (), "HEAD".to_string (), s.branch.clone ()].to_vec ())).flat_map (move \_ -> branch_to d s)
+
+branch_to : String -> Snap -> Effect () String AppEnv
+branch_to dir s =
+  | s.head.is_empty () = (git_code dir (["update-ref".to_string (), "-d".to_string (), s.branch.clone ()].to_vec ())).map (\_ -> ())
+  | _                  = (git_out dir (["update-ref".to_string (), s.branch.clone (), s.head.clone ()].to_vec ())).map (\_ -> ())
+
+-- Which operation `undo` means, and that it belongs to this checkout.
+pub chosen : &[Entry] -> &str -> Option u64 -> Result Entry String
+chosen all top which =
+  n = ((which.or_else (\-> latest all top)).ok_or ("no operations to undo in this checkout".to_string ()))?
+  e = ((find all n).ok_or ("no operation {n}"))?
+  | e.snap.worktree != top = Err "operation {n} was taken in {e.snap.worktree}; run undo there"
+  | _                      = Ok e
+
+-- `undo [n]`: the state is kept as an operation first, then HEAD, the work
+-- tree and the index are restored from the snapshot.
+pub undo : String -> Option u64 -> Effect String String AppEnv
+undo dir which = effect!
+  let at = ~located(dir.clone());
+  let all = ~entries(dir.clone());
+  let target = chosen(&all, &at.top, which)?;
+  let n = target.n;
+  let m = ~snapshot(dir.clone(), format!("undo {n}"));
+  ~moved_head(dir.clone(), target.snap.clone());
+  ~checked_out(dir.clone(), at.git_dir.clone(), target.commit.clone());
+  ~git_out(dir.clone(), vec!["read-tree".to_string(), format!("{}^2", target.commit)]);
+  ~git_code(dir.clone(), words(&["update-index", "-q", "--refresh"]));
+  format!("restored the state before op {n} ({}): HEAD, index, work tree; this undo is op {m}\n", target.snap.label)
+
+-- The repo's formatters and linters on `paths`, one after the other; the first
+-- that fails stops the commit.
+run_checks : String -> Vec Check -> Vec String -> Effect () String AppEnv
+run_checks dir checks paths =
+  | checks.is_empty () || paths.is_empty () = succeed (())
+  | _                                       =
+    mut rest = checks
+    first = rest.remove 0
+    mut args = (first.command[1..first.command.len ()]).to_vec ()
+    args.extend_from_slice (&paths)
+    call = Call {
+      program = first.command[0].clone (),
+      args,
+      env = Vec::new (),
+      dir = dir.clone (),
+    }
+    shown = first.command.join " "
+    kind = first.kind.clone ()
+    (run call).flat_map (move \r -> after_check dir rest paths kind shown r)
+
+after_check : String -> Vec Check -> Vec String -> String -> String -> Ran -> Effect () String AppEnv
+after_check dir rest paths kind shown r =
+  | r.code == 0 = run_checks dir rest paths
+  | _           =
+    said =
+      | r.err.trim ().is_empty () = tail_of (&r.out) 10
+      | _                         = tail_of (&r.err) 10
+    fail "vvcs.{kind} `{shown}` failed (exit {r.code}); nothing committed:\n{said}"
+
+-- The checks the repository asks for: its git config, then `.vvcs.config` at the top.
+configured : String -> String -> Effect (Vec Check) String AppEnv
+configured dir top = effect!
+  let pattern = "^vvcs\\.(format|lint)$".to_string();
+  let local = ~git_code(dir.clone(), vec!["config".to_string(), "--get-regexp".to_string(), pattern.clone()]);
+  let shared = ~git_code(dir.clone(), vec!["config".to_string(), "-f".to_string(), format!("{top}/.vvcs.config"), "--get-regexp".to_string(), pattern]);
+  checks_of(&format!("{}\n{}", local.out, shared.out))
+
+-- Those of `paths` that are files (not deleted ones), for the formatters.
+present : String -> Vec String -> Effect (Vec String) String AppEnv
+present dir paths =
+  | paths.is_empty () = succeed (Vec::new ())
+  | _                 =
+    mut rest = paths
+    first = rest.remove 0
+    d = dir.clone ()
+    (exists "{dir}/{first}").flat_map (move \here -> (present d rest).map (move \more -> kept here first more))
+
+kept : bool -> String -> Vec String -> Vec String
+kept here path more =
+  mut all = more
+  | here = all.insert 0 path
+  all
+
+checks_for : String -> String -> Vec String -> bool -> Effect () String AppEnv
+checks_for dir top paths check =
+  | !check = succeed (())
+  | _      =
+    d = dir.clone ()
+    p = paths.clone ()
+    (configured dir top).flat_map (move \cs -> (present (d.clone ()) p).flat_map (move \files -> run_checks d cs files))
+
+-- `git add` for the untracked ones of `paths`: `commit --only` takes only paths git knows.
+added : String -> Vec String -> Effect () String AppEnv
+added dir paths = effect!
+  let mut ask = words(&["ls-files", "-z", "--others", "--exclude-standard", "--"]);
+  ask.extend_from_slice(&paths);
+  let listed = ~git_out(dir.clone(), ask);
+  let fresh = nul_split(&listed);
+  if !fresh.is_empty() {
+      let mut add = words(&["add", "--"]);
+      add.extend_from_slice(&fresh);
+      ~git_out(dir.clone(), add);
+  }
+  ()
+
+pub commit_args : &str -> &[String] -> Vec String
+commit_args message paths =
+  mut args = words (&["commit", "--only", "--no-verify", "-q", "-m", message, "--"])
+  args.extend_from_slice paths
+  args
+
+-- `commit`: exactly `paths`, as they are in the work tree. Other staged
+-- entries stay staged, unstaged changes stay unstaged, no hook runs.
+pub commit : String -> Vec String -> String -> bool -> Effect String String AppEnv
+commit dir paths message check = effect!
+  let subject = subject_of(&message);
+  let at = ~located(dir.clone());
+  let n = ~snapshot(dir.clone(), format!("commit: {subject}"));
+  ~checks_for(dir.clone(), at.top.clone(), paths.clone(), check);
+  ~added(dir.clone(), paths.clone());
+  ~git_out(dir.clone(), commit_args(&message, &paths));
+  let sha = ~git_line(dir.clone(), words(&["rev-parse", "--short", "HEAD"]));
+  let files = ~git_out(dir.clone(), words(&["diff-tree", "--root", "-r", "--name-only", "--no-commit-id", "HEAD"]));
+  let count = files.lines().count();
+  format!("committed {sha} {subject} ({count} files); the state before is op {n}\n")
+
+-- `.tmp/` ignored (through info/exclude when the repository does not ignore it).
+excluded : String -> bool -> Effect () String AppEnv
+excluded common ignored =
+  | ignored = succeed (())
+  | _       = append_file "{common}/info/exclude" $ EXCLUDE.to_string ()
+
+-- The shared cargo target's config, written once.
+cargo_configured : String -> Effect () String AppEnv
+cargo_configured root =
+  path = cargo_config_path (&root)
+  p = path.clone ()
+  (exists path).flat_map (move \here -> written here p (cargo_config (&root)))
+
+written : bool -> String -> String -> Effect () String AppEnv
+written here path text =
+  | here = succeed (())
+  | _    = write_file path text
+
+pub worktree_add_args : &str -> &str -> Option String -> bool -> Vec String
+worktree_add_args path branch base known =
+  | known = words (&["worktree", "add", "-q", path, branch])
+  | _     =
+    from = base.unwrap_or ("HEAD".to_string ())
+    words (&["worktree", "add", "-q", "-b", branch, path, from.as_str ()])
+
+how_of : &str -> Option String -> bool -> String
+how_of branch base known =
+  | known && base.is_some () = "existing branch {branch}; BASE ignored"
+  | known                    = "existing branch {branch}"
+  | _                        =
+    from = base.unwrap_or ("HEAD".to_string ())
+    "new branch {branch} from {from}"
+
+-- `worktree new BRANCH [BASE]`.
+pub worktree_new : String -> String -> Option String -> Effect String String AppEnv
+worktree_new dir branch base = effect!
+  let at = ~located(dir.clone());
+  let root = root_of(&at.common)?;
+  let n = ~snapshot(dir.clone(), format!("worktree new {branch}"));
+  let path = slot_path(&root, &branch);
+  let ignored = ~git_code(root.clone(), vec!["check-ignore".to_string(), "-q".to_string(), path.clone()]);
+  ~excluded(at.common.clone(), ignored.code == 0);
+  ~cargo_configured(root.clone());
+  let known = ~git_code(root.clone(), vec!["show-ref".to_string(), "--verify".to_string(), "-q".to_string(), format!("refs/heads/{branch}")]);
+  let known = known.code == 0;
+  ~git_out(root.clone(), worktree_add_args(&path, &branch, base.clone(), known));
+  let target = cargo_target(&root);
+  format!("worktree {path}: {}; cargo target {target}; the state before is op {n}\n", how_of(&branch, base, known))
+
+-- `worktree rm BRANCH [--force]`: the worktree's state is kept as an operation first.
+pub worktree_rm : String -> String -> bool -> Effect String String AppEnv
+worktree_rm dir branch force = effect!
+  let at = ~located(dir.clone());
+  let root = root_of(&at.common)?;
+  let path = slot_path(&root, &branch);
+  let here = ~exists(path.clone());
+  if !here {
+      Err(format!("no worktree at {path}"))?;
+  }
+  let n = ~snapshot(path.clone(), format!("worktree rm {branch}"));
+  let mut args = words(&["worktree", "remove"]);
+  if force {
+      args.push("--force".to_string());
+  }
+  args.push(path.clone());
+  ~git_out(root.clone(), args);
+  format!("removed {path}; branch {branch} kept; its last state is op {n} (worktree new {branch}, then undo {n} there)\n")

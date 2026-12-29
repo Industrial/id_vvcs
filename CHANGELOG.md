@@ -2,4 +2,6 @@
 
 ## 0.1.0
 
-First release.
+First release: `status`, path-exact `commit` without hooks (after the repo's
+`vvcs.format`/`vvcs.lint`), the operation log with `log` and `undo`, `worktree new`/`rm`
+under `.tmp/wt` with a shared cargo target, and `vvcs mcp`.
