@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+### Fixes and other changes
+
+- chore(deps): bump id_vcov to v0.2.0 (#9) (6ee6470)
+
 ## 0.1.1
 
 ### Fixes and other changes

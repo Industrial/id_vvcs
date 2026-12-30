@@ -1,6 +1,6 @@
 [package]
 name = "id_vvcs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Industrial"]
 description = "Version control for many agents sharing one checkout: path-exact commits, an operation log with undo, worktrees"
