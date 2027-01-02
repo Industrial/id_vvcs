@@ -34,8 +34,8 @@ serde_json = "1"
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
 # Pinned exactly: bump deliberately and re-run the tests.
 [build-dependencies]
-voltaic-driver = "=3.1.0"
-voltaic-diag = "=3.1.0"
+voltaic-driver = "=3.2.0"
+voltaic-diag = "=3.2.0"
 
 [lib]
 name = "id_vvcs"
